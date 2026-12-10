@@ -143,13 +143,17 @@ normalize_int8_rows_for_cosine(raft::resources const& res, DeviceMatrixView devi
     const auto row_count = device_data_view.extent(0);
     const auto feature_count = device_data_view.extent(1);
     auto row_norms = raft::make_device_vector<float, index_type>(res, row_count);
-    auto stream = raft::resource::get_cuda_stream(res);
+    auto const_data_view = raft::make_device_matrix_view<const std::int8_t, index_type>(device_data_view.data_handle(),
+                                                                                        row_count, feature_count);
 
-    raft::linalg::reduce<true, true>(row_norms.data_handle(), device_data_view.data_handle(), feature_count, row_count,
-                                     0.0f, stream, false, raft::sq_op(), raft::add_op(), raft::sqrt_op());
-    raft::linalg::matrixVectorOp<true, false>(device_data_view.data_handle(), device_data_view.data_handle(),
-                                              row_norms.data_handle(), feature_count, row_count,
-                                              normalize_int8_cosine_op{}, stream);
+    // Resource/mdspan overloads: since raft 26.10, get_cuda_stream() returns a cuda::stream_ref that the
+    // raw-pointer overloads no longer accept.
+    // row_norms[i] = sqrt(sum_j data[i][j]^2)
+    raft::linalg::reduce<raft::Apply::ALONG_ROWS>(res, const_data_view, row_norms.view(), 0.0f, false, raft::sq_op(),
+                                                  raft::add_op(), raft::sqrt_op());
+    // data[i][j] = normalize(data[i][j], row_norms[i])
+    raft::linalg::matrix_vector_op<raft::Apply::ALONG_COLUMNS>(
+        res, const_data_view, raft::make_const_mdspan(row_norms.view()), device_data_view, normalize_int8_cosine_op{});
 }
 
 }  // namespace detail

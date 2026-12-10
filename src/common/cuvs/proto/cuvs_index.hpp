@@ -32,11 +32,13 @@
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/refine.hpp>
 #include <istream>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <raft/core/copy.hpp>
 #include <raft/core/logger.hpp>
 #include <type_traits>
+#include <variant>
 
 #include "common/cuvs/proto/cuvs_index_kind.hpp"
 
@@ -61,6 +63,20 @@ struct template_matches_index_kind<cuvs_index_kind::cagra, cuvs::neighbors::cagr
 
 template <cuvs_index_kind index_kind, template <typename...> typename index_template>
 auto static constexpr template_matches_index_kind_v = template_matches_index_kind<index_kind, index_template>::value;
+
+// Since cuVS 26.10 a CAGRA index only holds a non-owning view of its dataset. cuvs_index owns the
+// (padded, device-resident) dataset the view points to, so that its lifetime follows the index.
+// Other index kinds still own their data and need no extra storage.
+template <cuvs_index_kind index_kind, typename vector_index_type>
+struct owned_dataset {
+    using type = std::monostate;
+};
+
+template <typename vector_index_type>
+struct owned_dataset<cuvs_index_kind::cagra, vector_index_type> {
+    using type =
+        std::unique_ptr<cuvs::neighbors::device_padded_dataset<typename vector_index_type::value_type, std::int64_t>>;
+};
 
 }  // namespace detail
 
@@ -125,8 +141,7 @@ struct cuvs_index {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::brute_force::build(res, index_params, data)};
             } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
-                return cuvs_index<underlying_index_type, cuvs_index_args...>{
-                    cuvs::neighbors::cagra::build(res, index_params, data)};
+                return build_cagra(res, index_params, data);
             } else if constexpr (vector_index_kind == cuvs_index_kind::ivf_pq) {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::ivf_pq::build(res, index_params, data)};
@@ -145,8 +160,7 @@ struct cuvs_index {
                 return cuvs_index<underlying_index_type, cuvs_index_args...>{
                     cuvs::neighbors::ivf_pq::build(res, index_params, data)};
             } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
-                return cuvs_index<underlying_index_type, cuvs_index_args...>{
-                    cuvs::neighbors::cagra::build(res, index_params, data)};
+                return build_cagra(res, index_params, data);
             }
         }
     }
@@ -303,27 +317,52 @@ struct cuvs_index {
             cuvs::neighbors::ivf_pq::deserialize(res, is, &loaded_index);
             return cuvs_index{std::forward<decltype(loaded_index)>(loaded_index)};
         } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
-            cuvs::neighbors::cagra::index<T, IdxT> loaded_index(res);
-            cuvs::neighbors::cagra::deserialize(res, is, &loaded_index);
-            return cuvs_index{std::forward<decltype(loaded_index)>(loaded_index)};
+            vector_index_type loaded_index(res);
+            owned_dataset_type loaded_dataset{};
+            // When the stream includes the dataset, cuVS hands back the owning copy that loaded_index views.
+            cuvs::neighbors::cagra::deserialize(res, is, &loaded_index, &loaded_dataset);
+            return cuvs_index{std::move(loaded_index), std::move(loaded_dataset)};
         }
     }
 
     template <typename T, typename InputIdxT>
     void static update_dataset(raft::resources const& res, cuvs_index<underlying_index_type, cuvs_index_args...>& index,
                                raft::device_matrix_view<T const, InputIdxT> data) {
-        if constexpr (vector_index_kind == cuvs_index_kind::brute_force ||
-                      vector_index_kind == cuvs_index_kind::cagra) {
+        if constexpr (vector_index_kind == cuvs_index_kind::brute_force) {
             index.get_vector_index().update_dataset(res, data);
+        } else if constexpr (vector_index_kind == cuvs_index_kind::cagra) {
+            // cuVS >= 26.10: update_dataset is type-changing and takes a device-padded view. Make an owned
+            // padded copy, rebind the index to it, then release the previous dataset (after the rebind).
+            auto padded = cuvs::neighbors::make_device_padded_dataset(res, data);
+            index.vector_index_ =
+                cuvs::neighbors::cagra::update_dataset(res, std::move(index.vector_index_), padded->as_dataset_view());
+            index.owned_dataset_ = std::move(padded);
         } else {
             RAFT_FAIL("update_dataset is not supported for this index type");
         }
     }
 
  private:
+    using owned_dataset_type = typename detail::owned_dataset<vector_index_kind, vector_index_type>::type;
+
+    template <typename DataMdspanT>
+    auto static build_cagra(raft::resources const& res, index_params_type const& index_params, DataMdspanT data) {
+        // cuVS >= 26.10 CAGRA indexes do not copy the dataset; they keep a view of it. Copy the input (host or
+        // device) into an owned, CAGRA-padded device dataset and build on a view of that copy. This matches the
+        // pre-26.10 behaviour, where cagra::build made its own device copy.
+        auto padded = cuvs::neighbors::make_device_padded_dataset(res, data);
+        auto built = cuvs::neighbors::cagra::build(res, index_params, padded->as_dataset_view());
+        return cuvs_index{std::move(built), std::move(padded)};
+    }
+
+    // Declared before vector_index_ so that it is destroyed after the index that views it.
+    owned_dataset_type owned_dataset_{};
     vector_index_type vector_index_;
 
     explicit cuvs_index(vector_index_type&& vector_index) : vector_index_{std::move(vector_index)} {
+    }
+    cuvs_index(vector_index_type&& vector_index, owned_dataset_type&& dataset)
+        : owned_dataset_{std::move(dataset)}, vector_index_{std::move(vector_index)} {
     }
 };
 

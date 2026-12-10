@@ -113,11 +113,13 @@ static std::set<std::pair<std::string, VecType>> legal_knowhere_index = {
     {IndexEnum::INDEX_DISKANN, VecType::VECTOR_FLOAT},
     {IndexEnum::INDEX_DISKANN, VecType::VECTOR_FLOAT16},
     {IndexEnum::INDEX_DISKANN, VecType::VECTOR_BFLOAT16},
+    {IndexEnum::INDEX_DISKANN, VecType::VECTOR_INT8},
 
     // aisaq
     {IndexEnum::INDEX_AISAQ, VecType::VECTOR_FLOAT},
     {IndexEnum::INDEX_AISAQ, VecType::VECTOR_FLOAT16},
     {IndexEnum::INDEX_AISAQ, VecType::VECTOR_BFLOAT16},
+    {IndexEnum::INDEX_AISAQ, VecType::VECTOR_INT8},
 
 #ifdef KNOWHERE_WITH_SVS
     // svs index

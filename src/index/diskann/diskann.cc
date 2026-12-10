@@ -39,8 +39,8 @@
 namespace knowhere {
 template <typename DataType>
 class DiskANNIndexNode : public IndexNode {
-    static_assert(KnowhereFloatTypeCheck<DataType>::value,
-                  "DiskANN only support floating point data type(float32, float16, bfloat16)");
+    static_assert(TypeMatch<DataType, fp32, fp16, bf16, int8>::value,
+                  "DiskANN only support float32, float16, bfloat16 and int8 data types");
 
  public:
     using DistType = float;
@@ -95,6 +95,8 @@ class DiskANNIndexNode : public IndexNode {
             return sizeof(uint16_t) * dim;
         } else if constexpr (std::is_same_v<DataType, knowhere::bf16>) {
             return sizeof(uint16_t) * dim;
+        } else if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+            return sizeof(int8_t) * dim;
         }
         LOG_KNOWHERE_ERROR_ << "Invalid data type: " << typeid(DataType).name();
         return std::nullopt;
@@ -416,19 +418,23 @@ AnyIndexFileExist(const std::string& index_prefix) {
            file_exist(GetOptionalFilenames(index_prefix));
 }
 
+template <typename DataType>
 inline bool
 CheckMetric(const std::string& diskann_metric) {
     if (diskann_metric != knowhere::metric::L2 && diskann_metric != knowhere::metric::IP &&
         diskann_metric != knowhere::metric::COSINE) {
-        LOG_KNOWHERE_ERROR_ << "DiskANN currently only supports floating point "
-                               "data for Minimum Euclidean "
-                               "distance(L2), Max Inner Product Search(IP) "
-                               "and Minimum Cosine Search(COSINE)."
-                            << std::endl;
+        LOG_KNOWHERE_ERROR_ << "DiskANN only supports Minimum Euclidean distance(L2), Max Inner Product "
+                               "Search(IP) and Minimum Cosine Search(COSINE).";
         return false;
-    } else {
-        return true;
     }
+    // int8 vectors cannot hold the normalized / augmented vectors required by IP and COSINE
+    if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+        if (diskann_metric != knowhere::metric::L2) {
+            LOG_KNOWHERE_ERROR_ << "DiskANN with int8 data only supports L2 metric, got " << diskann_metric;
+            return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -438,12 +444,30 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
                                   milvus::OpContext* op_context) {
     assert(file_manager_ != nullptr);
     auto build_conf = static_cast<const DiskANNConfig&>(*cfg);
-    if (!CheckMetric(build_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(build_conf.metric_type.value())) {
         LOG_KNOWHERE_ERROR_ << "Invalid metric type: " << build_conf.metric_type.value();
         return Status::invalid_metric_type;
     }
     if (!(build_conf.index_prefix.has_value() && build_conf.data_path.has_value())) {
         LOG_KNOWHERE_ERROR_ << "DiskANN file path for build is empty." << std::endl;
+        return Status::invalid_param_in_json;
+    }
+    if (build_conf.max_degree.value() > (int)diskann::defaults::MAX_GRAPH_DEGREE) {
+        LOG_KNOWHERE_ERROR_ << "max degree: " << build_conf.max_degree.value()
+                            << " more than maximum allowed max degree value: " << diskann::defaults::MAX_GRAPH_DEGREE;
+        return Status::invalid_param_in_json;
+    }
+    size_t vector_size = build_conf.dim.value() * sizeof(DataType);
+    if (vector_size > (size_t)diskann::defaults::MAX_VECTOR_SIZE) {
+        LOG_KNOWHERE_ERROR_ << "vector_size: " << build_conf.dim.value()
+                            << " is more than supported vector size: " << diskann::defaults::MAX_VECTOR_SIZE;
+        return Status::invalid_param_in_json;
+    }
+    _u64 max_node_len =
+        (((_u64)build_conf.max_degree.value() + 1) * sizeof(unsigned)) + (build_conf.dim.value() * sizeof(DataType));
+    if (max_node_len > (_u64)diskann::defaults::MAX_NODE_LEN) {
+        LOG_KNOWHERE_ERROR_ << "max node len: " << max_node_len
+                            << " is more than maximum allowed: " << diskann::defaults::MAX_NODE_LEN;
         return Status::invalid_param_in_json;
     }
     if (AnyIndexFileExist(build_conf.index_prefix.value())) {
@@ -593,7 +617,7 @@ template <typename DataType>
 Status
 DiskANNIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<Config> cfg) {
     auto prep_conf = static_cast<const DiskANNConfig&>(*cfg);
-    if (!CheckMetric(prep_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(prep_conf.metric_type.value())) {
         return Status::invalid_metric_type;
     }
     if (is_prepared_.load()) {
@@ -845,7 +869,7 @@ DiskANNIndexNode<DataType>::AnnIterator(const DataSetPtr dataset, std::unique_pt
     }
 
     auto search_conf = static_cast<const DiskANNConfig&>(*cfg);
-    if (!CheckMetric(search_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(search_conf.metric_type.value())) {
         return expected<std::vector<IndexNode::IteratorPtr>>::Err(Status::invalid_metric_type,
                                                                   "unsupported metric type");
     }
@@ -890,7 +914,7 @@ DiskANNIndexNode<DataType>::Search(const DataSetPtr dataset, std::unique_ptr<Con
     }
 
     auto search_conf = static_cast<const DiskANNConfig&>(*cfg);
-    if (!CheckMetric(search_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(search_conf.metric_type.value())) {
         return expected<DataSetPtr>::Err(Status::invalid_metric_type, "unsupported metric type");
     }
     auto k = static_cast<uint64_t>(search_conf.k.value());
@@ -1094,6 +1118,7 @@ DiskANNIndexNode<DataType>::GetCachedNodeNum(const float cache_dram_budget, cons
 KNOWHERE_SIMPLE_REGISTER_DENSE_FLOAT_ALL_GLOBAL(DISKANN_DEPRECATED, DiskANNIndexNode,
                                                 knowhere::feature::DISK | knowhere::feature::EMB_LIST)
 #else
+KNOWHERE_SIMPLE_REGISTER_DENSE_INT_GLOBAL(DISKANN, DiskANNIndexNode, knowhere::feature::DISK);
 KNOWHERE_SIMPLE_REGISTER_DENSE_FLOAT_ALL_GLOBAL(DISKANN, DiskANNIndexNode,
                                                 knowhere::feature::DISK | knowhere::feature::EMB_LIST)
 #endif

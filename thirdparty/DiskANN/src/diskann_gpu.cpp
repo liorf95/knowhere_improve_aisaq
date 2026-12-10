@@ -269,6 +269,14 @@ template raft::device_matrix<uint8_t, int64_t> read_bin_dataset<uint8_t,
 		int64_t>(const raft::device_resources &dev_resources,
 		const std::string &fname);
 
+template raft::device_matrix<int8_t, int64_t> read_bin_dataset<int8_t,
+		int64_t>(const raft::device_resources &dev_resources,
+		const std::string &fname);
+
+template raft::device_matrix<half, int64_t> read_bin_dataset<half,
+		int64_t>(const raft::device_resources &dev_resources,
+		const std::string &fname);
+
 template void vamana_build_and_write<float>(
 		raft::device_resources const &dev_resources,
 		raft::device_matrix_view<const float, int64_t> dataset,
@@ -278,6 +286,18 @@ template void vamana_build_and_write<float>(
 template void vamana_build_and_write<uint8_t>(
 		raft::device_resources const &dev_resources,
 		raft::device_matrix_view<const uint8_t, int64_t> dataset,
+		std::string out_fname, int degree, int visited_size, float max_fraction,
+		int iters);
+
+template void vamana_build_and_write<int8_t>(
+		raft::device_resources const &dev_resources,
+		raft::device_matrix_view<const int8_t, int64_t> dataset,
+		std::string out_fname, int degree, int visited_size, float max_fraction,
+		int iters);
+
+template void vamana_build_and_write<half>(
+		raft::device_resources const &dev_resources,
+		raft::device_matrix_view<const half, int64_t> dataset,
 		std::string out_fname, int degree, int visited_size, float max_fraction,
 		int iters);
 

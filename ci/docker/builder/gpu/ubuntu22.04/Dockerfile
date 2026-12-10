@@ -1,8 +1,8 @@
 FROM nvidia/cuda:12.9.1-devel-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV CMAKE_VERSION="v3.30.5"
-ENV CMAKE_TAR="cmake-3.30.5-linux-x86_64.tar.gz"
+ENV CMAKE_VERSION="v4.4.5"
+ENV CMAKE_TAR="cmake-4.4.5-linux-x86_64.tar.gz"
 ENV CCACHE_VERSION="v4.9.1"
 ENV CCACHE_DIR="ccache-4.9.1-linux-x86_64"
 ENV CCACHE_TAR="ccache-4.9.1-linux-x86_64.tar.xz"
@@ -10,13 +10,15 @@ ENV CCACHE_TAR="ccache-4.9.1-linux-x86_64.tar.xz"
 RUN apt update \
     && apt install -y ca-certificates apt-transport-https software-properties-common lsb-release \
     && apt install -y --no-install-recommends wget curl git make gfortran gcc g++ swig \
-    && apt install -y gcc-12 g++-12 \
+    && add-apt-repository -y ppa:ubuntu-toolchain-r/test \
+    && apt update \
+    && apt install -y gcc-13 g++-13 \
     && apt install -y python3.11 python3.11-dev python3.11-distutils \
     && apt install -y python3-setuptools \
     && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-11 110 \
-    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 120 \
+    && update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-13 130 \
     && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 110 \
-    && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-12 120 \
+    && update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-13 130 \
     && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.10 310 \
     && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.11 311 \
     && curl -sS https://bootstrap.pypa.io/get-pip.py | python3 \

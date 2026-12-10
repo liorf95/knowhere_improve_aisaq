@@ -30,7 +30,10 @@ set -euo pipefail
 CONAN_VERSION="2.28.1"
 UV_VERSION="0.12.3"
 CONAN_REMOTE_URL="https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2"
-CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-3.28.1}"
+# cuVS >= 26.10 (GPU build) requires CMake >= 4.3 (via raft) and a C++20 standard
+# library with <format>, i.e. GCC >= 13.
+CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-4.3}"
+GCC_MIN_VERSION="${GCC_MIN_VERSION:-13}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KNOWHERE_PYTHON_VENV="${KNOWHERE_PYTHON_VENV:-${REPO_ROOT}/python/.venv}"
@@ -226,6 +229,36 @@ if [[ "${OS}" == "Linux" ]]; then
         esac
     }
 
+    install_recent_gcc_apt() {
+        local current
+        current="$(gcc -dumpversion 2>/dev/null || true)"
+        if [[ -n "${current}" ]] && version_ge "${current}" "${GCC_MIN_VERSION}"; then
+            echo "[install_deps] GCC ${current} satisfies >= ${GCC_MIN_VERSION}."
+            return
+        fi
+
+        local codename
+        codename="$(ubuntu_codename)"
+        case "${codename}" in
+            jammy)
+                # Ubuntu 22.04 ships GCC 11/12 only; GCC 13 comes from the toolchain PPA.
+                echo "[install_deps] Installing GCC ${GCC_MIN_VERSION} from ppa:ubuntu-toolchain-r/test for ${codename}..."
+                apt_get install -y software-properties-common
+                run_privileged add-apt-repository -y ppa:ubuntu-toolchain-r/test
+                apt_get update
+                ;;
+            *)
+                echo "[install_deps] Using distribution GCC ${GCC_MIN_VERSION} packages for ${codename:-unknown Ubuntu release}."
+                ;;
+        esac
+
+        apt_get install -y "gcc-${GCC_MIN_VERSION}" "g++-${GCC_MIN_VERSION}"
+        # Make it the default gcc/g++ so `conan profile detect` and CMake pick it up.
+        run_privileged update-alternatives --install /usr/bin/gcc gcc "/usr/bin/gcc-${GCC_MIN_VERSION}" "${GCC_MIN_VERSION}0"
+        run_privileged update-alternatives --install /usr/bin/g++ g++ "/usr/bin/g++-${GCC_MIN_VERSION}" "${GCC_MIN_VERSION}0"
+        echo "[install_deps] Default compiler is now $(gcc --version | head -n1)."
+    }
+
     install_recent_cmake_apt() {
         if cmake_satisfies_minimum; then
             echo "[install_deps] CMake $(cmake_version) satisfies >= ${CMAKE_MIN_VERSION}."
@@ -287,6 +320,7 @@ if [[ "${OS}" == "Linux" ]]; then
             unzip                      # wheel: readelf wheel RPATH inspection
         )
         apt_get install -y "${packages[@]}"
+        install_recent_gcc_apt
         install_recent_cmake_apt
 
     elif command -v yum >/dev/null 2>&1; then

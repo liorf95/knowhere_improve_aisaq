@@ -12,6 +12,8 @@ class KmeansConfig : public BaseConfig {
  public:
     CFG_INT num_clusters;
     CFG_INT num_iter;
+    CFG_INT num_tries;
+    CFG_FLOAT max_ratio;
     KNOWHERE_DECLARE_CONFIG(KmeansConfig) {
         KNOWHERE_CONFIG_DECLARE_FIELD(num_clusters)
             .description("the number of clusters")
@@ -22,6 +24,16 @@ class KmeansConfig : public BaseConfig {
             .description("The number training iterations")
             .set_default(12)
             .set_range(1, 50)
+            .for_cluster();
+        KNOWHERE_CONFIG_DECLARE_FIELD(num_tries)
+            .description("Number of k-means restarts for first batch")
+            .set_default(20)
+            .set_range(1, 100)
+            .for_cluster();
+        KNOWHERE_CONFIG_DECLARE_FIELD(max_ratio)
+            .description("Max cluster size as ratio of average for balanced assignment (0 to disable)")
+            .set_default(3.0)
+            .set_range(0.0, 10.0)
             .for_cluster();
     }
 };

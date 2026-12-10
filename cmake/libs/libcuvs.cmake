@@ -16,9 +16,21 @@
 add_definitions(-DKNOWHERE_WITH_CUVS)
 set(CUVS_VERSION "${RAPIDS_VERSION}")
 set(CUVS_FORK "rapidsai")
-# Note: cuVS 26.02 officially supports CUDA 12.9+. Building with CUDA 12.2
+# Note: cuVS 26.10 officially supports CUDA 12.9+. Building with CUDA 12.2
 # is untested upstream and may break with future cuVS patches.
-set(CUVS_PINNED_TAG "v26.02.00")
+set(CUVS_PINNED_TAG "v26.10.00")
+
+# cuVS >= 26.10 depends on rtcx, which looks up zstd through rapids_cpm_find unless a
+# `zstd` target already exists. That lookup finds the Conan zstd config from inside the
+# cuVS subdirectory, so `zstd::libzstd_static` is only visible there and the Conan
+# packages that link it at top level (folly, libdwarf) fail to configure. Find the Conan
+# zstd (a direct requirement when with_cuvs=True, see conanfile.py) at top level and
+# hand it to rtcx as `zstd`.
+find_package(zstd REQUIRED)
+if(NOT TARGET zstd)
+  add_library(zstd INTERFACE IMPORTED GLOBAL)
+  target_link_libraries(zstd INTERFACE zstd::libzstd_static)
+endif()
 
 rapids_find_package(CUDAToolkit REQUIRED BUILD_EXPORT_SET knowhere-exports
                     INSTALL_EXPORT_SET knowhere-exports)
@@ -27,6 +39,14 @@ function(find_and_configure_cuvs)
   set(oneValueArgs VERSION FORK PINNED_TAG BUILD_MG_ALGOS)
   cmake_parse_arguments(PKG "${options}" "${oneValueArgs}" "${multiValueArgs}"
                         ${ARGN})
+
+  # Conan's toolchain sets CMAKE_CXX_EXTENSIONS OFF (strict -std=c++20). cuVS >= 26.10
+  # pulls in kvikio, whose NVTX macros (also expanded in cuVS sources via kvikio headers)
+  # rely on GNU ##__VA_ARGS__ comma elision, which GCC only performs in gnu++ mode.
+  # Restore CMake's default for the cuVS subtree only; this is function scope, so
+  # knowhere's own targets are unaffected.
+  set(CMAKE_CXX_EXTENSIONS ON)
+  set(CMAKE_CUDA_EXTENSIONS ON)
 
   # -----------------------------------------------------
   # Invoke CPM find_package()

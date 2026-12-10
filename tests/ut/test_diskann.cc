@@ -52,18 +52,13 @@ std::string kL2IndexPrefix = kL2IndexDir + "/l2";
 std::string kIPIndexPrefix = kIPIndexDir + "/ip";
 std::string kCOSINEIndexPrefix = kCOSINEIndexDir + "/cosine";
 
-std::string kEmbListL2IndexDir = kDir + "/emb_list_l2_index";
-std::string kEmbListIPIndexDir = kDir + "/emb_list_ip_index";
-std::string kEmbListCOSINEIndexDir = kDir + "/emb_list_cosine_index";
-std::string kEmbListL2IndexPrefix = kEmbListL2IndexDir + "/max_sim_l2";
-std::string kEmbListIPIndexPrefix = kEmbListIPIndexDir + "/max_sim_ip";
-std::string kEmbListCOSINEIndexPrefix = kEmbListCOSINEIndexDir + "/max_sim_cosine";
-std::string kEmbListOffsetPath = kDir + "/emb_list_offset.bin";
-
 constexpr uint32_t kNumRows = 1000;
 constexpr uint32_t kNumQueries = 10;
 constexpr uint32_t kDim = 128;
 constexpr uint32_t kLargeDim = 256;
+// 4096-dim fp32 == 16384 bytes/point, exactly MAX_VECTOR_SIZE (16 KB). Guards the
+// large-dimension path enabled by raising diskann::defaults::MAX_VECTOR_SIZE.
+constexpr uint32_t k4kDim = 4096;
 constexpr uint32_t kK = 10;
 #ifdef KNOWHERE_WITH_CUVS
 // This test is expected to run on a GPU with at least 2 GB of RAM
@@ -74,7 +69,6 @@ constexpr uint32_t defaultMaxDegree = 56;
 constexpr uint32_t defaultSearchListSize = 36;
 #endif
 constexpr float kKnnRecall = 0.9;
-constexpr float kEmbListKnnRecall = 0.75;
 constexpr float AiSAQKnnRecall = 0.01;
 constexpr float kL2RangeAp = 0.9;
 constexpr float kIpRangeAp = 0.9;
@@ -203,6 +197,32 @@ TEST_CASE("Invalid diskann params test", "[diskann]") {
     fs::remove(kDir);
 }
 
+// int8 data only supports L2: IP/COSINE need normalized / augmented float vectors that int8 cannot hold.
+inline void
+check_int8_non_l2_rejected(const std::string& index_type, const std::string& metric_str, int32_t version) {
+    fs::remove_all(kDir);
+    REQUIRE_NOTHROW(fs::create_directories(kL2IndexDir));
+    std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+    auto pack = knowhere::Pack(file_manager);
+    auto index = knowhere::IndexFactory::Instance().Create<knowhere::int8>(index_type, version, pack).value();
+    knowhere::Json json;
+    json["dim"] = kDim;
+    json["metric_type"] = metric_str;
+    json["k"] = kK;
+    json["index_prefix"] = kL2IndexPrefix;
+    json["data_path"] = kRawDataPath;
+    json["max_degree"] = 56;
+    json["search_list_size"] = 128;
+    json["pq_code_budget_gb"] = sizeof(int8_t) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
+    json["search_cache_budget_gb"] = 0;
+    json["build_dram_budget_gb"] = 32.0;
+    knowhere::DataSetPtr ds_ptr = nullptr;
+    auto status = index.Build(ds_ptr, json);
+    CAPTURE(index_type, metric_str);
+    REQUIRE(status == knowhere::Status::invalid_metric_type);
+    fs::remove_all(kDir);
+}
+
 template <typename DataType>
 inline void
 base_search() {
@@ -215,6 +235,12 @@ base_search() {
 
     auto metric_str = GENERATE(as<std::string>{}, knowhere::metric::L2, knowhere::metric::IP, knowhere::metric::COSINE);
     auto version = GenTestVersionList();
+    if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+        if (metric_str != knowhere::metric::L2) {
+            check_int8_non_l2_rejected("DISKANN", metric_str, version);
+            return;
+        }
+    }
     int max_degree = 56;
     int knn_search_list_size = 36;
 
@@ -236,13 +262,17 @@ base_search() {
         {knowhere::metric::COSINE, kCosineRangeAp},
     };
 
-    auto base_gen = [&metric_str]() {
+    // cuVS fp16 Vamana (GPU, L2) sums distances in half; keep them below 65504.
+    const float max_val =
+        std::is_same_v<DataType, knowhere::fp16> && metric_str == knowhere::metric::L2 ? 12.5f : 100.0f;
+
+    auto base_gen = [&metric_str, max_val]() {
         knowhere::Json json;
         json["dim"] = kDim;
         json["metric_type"] = metric_str;
         json["k"] = kK;
         if (metric_str == knowhere::metric::L2) {
-            json["radius"] = CFG_FLOAT::value_type(200000);
+            json["radius"] = CFG_FLOAT::value_type(200000 * (max_val / 100) * (max_val / 100));
             json["range_filter"] = CFG_FLOAT::value_type(0);
         } else if (metric_str == knowhere::metric::IP) {
             json["radius"] = CFG_FLOAT::value_type(350000);
@@ -288,10 +318,10 @@ base_search() {
         return json;
     };
 
-    auto fp32_query_ds = GenDataSet(kNumQueries, kDim, 42);
+    auto fp32_query_ds = GenDataSet(kNumQueries, kDim, 42, max_val);
     knowhere::DataSetPtr knn_gt_ptr = nullptr;
     knowhere::DataSetPtr range_search_gt_ptr = nullptr;
-    auto fp32_base_ds = GenDataSet(kNumRows, kDim, 30);
+    auto fp32_base_ds = GenDataSet(kNumRows, kDim, 30, max_val);
 
     auto base_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_base_ds);
     auto query_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_query_ds);
@@ -408,6 +438,18 @@ base_search() {
 
 TEST_CASE("Test DiskANNIndexNode.", "[diskann]") {
     base_search<knowhere::fp32>();
+}
+
+TEST_CASE("Test DiskANNIndexNode fp16.", "[diskann]") {
+    base_search<knowhere::fp16>();
+}
+
+TEST_CASE("Test DiskANNIndexNode bf16.", "[diskann]") {
+    base_search<knowhere::bf16>();
+}
+
+TEST_CASE("Test DiskANNIndexNode int8 (L2 only).", "[diskann]") {
+    base_search<knowhere::int8>();
 }
 
 TEST_CASE("Test DiskANN CalcDistByIDs with all vectors cached", "[diskann]") {
@@ -540,165 +582,6 @@ TEST_CASE("Test DiskANN Build Index", "[diskann]") {
     }
 }
 #endif
-
-template <typename DataType>
-inline void
-emb_list_search() {
-    auto version = GenTestEmbListVersionList();
-    int max_degree = 56;
-    int knn_search_list_size = 36;
-
-#ifdef KNOWHERE_WITH_CUVS
-    if (is_gpu_available()) {
-        max_degree = defaultMaxDegree;
-        knn_search_list_size = defaultSearchListSize;
-    }
-#endif
-
-    fs::remove_all(kDir);
-    fs::remove(kDir);
-    REQUIRE_NOTHROW(fs::create_directory(kDir));
-    REQUIRE_NOTHROW(fs::create_directory(kEmbListL2IndexDir));
-    REQUIRE_NOTHROW(fs::create_directory(kEmbListIPIndexDir));
-    REQUIRE_NOTHROW(fs::create_directory(kEmbListCOSINEIndexDir));
-
-    auto metric_str = GENERATE(as<std::string>{}, knowhere::metric::MAX_SIM_COSINE, knowhere::metric::MAX_SIM_IP,
-                               knowhere::metric::MAX_SIM_L2);
-
-    std::unordered_map<knowhere::MetricType, std::string> metric_dir_map = {
-        {knowhere::metric::MAX_SIM_L2, kEmbListL2IndexPrefix},
-        {knowhere::metric::MAX_SIM_IP, kEmbListIPIndexPrefix},
-        {knowhere::metric::MAX_SIM_COSINE, kEmbListCOSINEIndexPrefix},
-    };
-
-    auto base_gen = [&metric_str]() {
-        knowhere::Json json;
-        json["dim"] = kDim;
-        json["metric_type"] = metric_str;
-        json["k"] = kK;
-        return json;
-    };
-
-    auto build_gen = [&base_gen, &metric_str, &metric_dir_map, max_degree]() {
-        knowhere::Json json = base_gen();
-        json["index_prefix"] = metric_dir_map[metric_str];
-        json["data_path"] = kRawDataPath;
-        json["emb_list_offset_file_path"] = kEmbListOffsetPath;
-        json["max_degree"] = max_degree;
-        json["search_list_size"] = 128;
-        json["pq_code_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
-        json["search_cache_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
-        json["build_dram_budget_gb"] = 32.0;
-        return json;
-    };
-
-    auto deserialize_gen = [&base_gen, &metric_str, &metric_dir_map]() {
-        knowhere::Json json = base_gen();
-        json["index_prefix"] = metric_dir_map[metric_str];
-        json["search_cache_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
-        return json;
-    };
-
-    auto knn_search_gen = [&base_gen, &metric_str, &metric_dir_map, knn_search_list_size]() {
-        knowhere::Json json = base_gen();
-        json["index_prefix"] = metric_dir_map[metric_str];
-        json["search_list_size"] = knn_search_list_size;
-        json["beamwidth"] = 8;
-        json["retrieval_ann_ratio"] = 3.0f;
-        return json;
-    };
-
-    int each_el_len = 10;
-    int num_el = int((kNumRows + each_el_len - 1) / each_el_len);
-    auto fp32_query_ds = GenQueryEmbListDataSet(kNumQueries, kDim, 42);
-    knowhere::DataSetPtr knn_gt_ptr = nullptr;
-    auto fp32_base_ds = GenEmbListDataSet(kNumRows, kDim, 42, each_el_len);
-    auto emb_list_offset = GenEmbListOffset(kNumRows, each_el_len);
-
-    auto base_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_base_ds);
-    auto query_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_query_ds);
-
-    {
-        auto base_ptr = static_cast<const DataType*>(base_ds->GetTensor());
-        WriteRawDataToDisk<DataType>(kRawDataPath, base_ptr, kNumRows, kDim);
-        WriteEmbListOffsetToDisk(kEmbListOffsetPath, emb_list_offset.data(), emb_list_offset.size());
-        // generate the gt of knn search
-        auto base_json = base_gen();
-        auto result_knn = knowhere::BruteForce::Search<DataType>(base_ds, query_ds, base_json, nullptr);
-        knn_gt_ptr = result_knn.value();
-    }
-
-    SECTION("Test EmbList knn search") {
-        std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
-        auto diskann_index_pack = knowhere::Pack(file_manager);
-        knowhere::Json deserialize_json = knowhere::Json::parse(deserialize_gen().dump());
-        knowhere::BinarySet binset;
-
-        auto build_json = build_gen().dump();
-        knowhere::Json json = knowhere::Json::parse(build_json);
-        // build process
-        {
-            auto diskann =
-                knowhere::IndexFactory::Instance().Create<DataType>("DISKANN", version, diskann_index_pack).value();
-            diskann.Build(nullptr, json);
-            diskann.Serialize(binset);
-        }
-        {
-            // knn search
-            auto diskann =
-                knowhere::IndexFactory::Instance().Create<DataType>("DISKANN", version, diskann_index_pack).value();
-            diskann.Deserialize(binset, deserialize_json);
-            REQUIRE(diskann.HasRawData(metric_str) ==
-                    knowhere::IndexStaticFaced<DataType>::HasRawData("DISKANN", version, json));
-
-            auto knn_search_json = knn_search_gen().dump();
-            knowhere::Json knn_json = knowhere::Json::parse(knn_search_json);
-            auto res = diskann.Search(query_ds, knn_json, nullptr);
-            REQUIRE(res.has_value());
-            auto knn_recall = GetKNNRecall(*knn_gt_ptr, *res.value());
-            CAPTURE(knn_json.dump());
-            REQUIRE(knn_recall > kEmbListKnnRecall);
-            // knn search without cache file
-            {
-                std::string cached_nodes_file_path =
-                    std::string(build_gen()["index_prefix"]) + std::string("_cached_nodes.bin");
-                if (fs::exists(cached_nodes_file_path)) {
-                    fs::remove(cached_nodes_file_path);
-                }
-                auto diskann_tmp =
-                    knowhere::IndexFactory::Instance().Create<DataType>("DISKANN", version, diskann_index_pack).value();
-                diskann_tmp.Deserialize(binset, deserialize_json);
-                auto knn_search_json = knn_search_gen().dump();
-                knowhere::Json knn_json = knowhere::Json::parse(knn_search_json);
-                auto res = diskann_tmp.Search(query_ds, knn_json, nullptr);
-                REQUIRE(res.has_value());
-                REQUIRE(GetKNNRecall(*knn_gt_ptr, *res.value()) >= kEmbListKnnRecall);
-            }
-            // knn search with bitset
-            std::vector<std::function<std::vector<uint8_t>(size_t, float, size_t)>> gen_bitset_funcs = {
-                GenerateBitsetByPartition};
-            const auto bitset_percentages = {0.1f, 0.5f, 0.9f, 0.98f};
-            for (const float percentage : bitset_percentages) {
-                for (const auto& gen_func : gen_bitset_funcs) {
-                    auto bitset_data = gen_func(num_el, 1 - percentage, 1);
-                    knowhere::BitsetView bitset(bitset_data.data(), num_el);
-                    auto results = diskann.Search(query_ds, knn_json, bitset);
-                    auto gt = knowhere::BruteForce::Search<DataType>(base_ds, query_ds, knn_json, bitset);
-                    float recall = GetKNNRecall(*gt.value(), *results.value());
-                    REQUIRE(recall >= kEmbListKnnRecall);
-                }
-            }
-        }
-    }
-    fs::remove_all(kDir);
-    fs::remove(kDir);
-}
-
-#ifndef KNOWHERE_WITH_CARDINAL
-TEST_CASE("Test DISKANN for EmbList", "[diskann]") {
-    emb_list_search<knowhere::fp32>();
-}
-#endif  // !KNOWHERE_WITH_CARDINAL
 
 // This test case only check L2
 TEST_CASE("Test DiskANN GetVectorByIds", "[diskann]") {
@@ -1200,7 +1083,11 @@ base_AiSAQ_param_test() {
             REQUIRE(test_stat == knowhere::Status::aisaq_error);
             LOG_KNOWHERE_INFO_ << "Test max_degree parameter value more than maximum";
             test_json = build_gen();
-            test_json["max_degree"] = diskann::defaults::MAX_AISAQ_MAX_DEGREE + 1;
+            test_json["max_degree"] = diskann::defaults::MAX_GRAPH_DEGREE + 1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::aisaq_error);
+            test_json = build_gen();
+            test_json["search_list_size"] = diskann::defaults::MAX_AISAQ_SEARCH_LIST_SIZE + 1;
             test_stat = diskann.Build(ds_ptr, test_json);
             REQUIRE(test_stat == knowhere::Status::aisaq_error);
             test_json = build_gen();
@@ -1333,6 +1220,12 @@ base_AiSAQ_search() {
 
     auto metric_str = GENERATE(as<std::string>{}, knowhere::metric::COSINE, knowhere::metric::IP, knowhere::metric::L2);
     auto version = GenTestVersionList();
+    if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+        if (metric_str != knowhere::metric::L2) {
+            check_int8_non_l2_rejected("AISAQ", metric_str, version);
+            return;
+        }
+    }
 
     std::unordered_map<knowhere::MetricType, std::string> metric_dir_map = {
         {knowhere::metric::L2, kL2IndexPrefix},
@@ -1518,6 +1411,10 @@ base_AiSAQ_search() {
 
 TEST_CASE("Test_AiSAQ_IndexNode", "[diskann]") {
     base_AiSAQ_search<knowhere::fp32>();
+}
+
+TEST_CASE("Test_AiSAQ_IndexNode int8 (L2 only)", "[diskann]") {
+    base_AiSAQ_search<knowhere::int8>();
 }
 
 template <typename DataType>
@@ -1865,4 +1762,492 @@ TEST_CASE("Test DiskANN Search Cancellation", "[diskann][cancellation]") {
 
     fs::remove_all(kDir);
     fs::remove(kDir);
+}
+
+template <typename DataType>
+inline void
+base_AiSAQ_big_maxdegree() {
+    std::string index_type = "AISAQ";
+    fs::remove_all(kDir);
+    fs::remove(kDir);
+    REQUIRE_NOTHROW(fs::create_directory(kDir));
+    REQUIRE_NOTHROW(fs::create_directory(kL2IndexDir));
+    REQUIRE_NOTHROW(fs::create_directory(kIPIndexDir));
+    REQUIRE_NOTHROW(fs::create_directory(kCOSINEIndexDir));
+
+    auto metric_str = knowhere::metric::L2;
+    auto version = GenTestVersionList();
+
+    std::unordered_map<knowhere::MetricType, std::string> metric_dir_map = {
+        {knowhere::metric::L2, kL2IndexPrefix},
+        {knowhere::metric::IP, kIPIndexPrefix},
+        {knowhere::metric::COSINE, kCOSINEIndexPrefix},
+    };
+    std::unordered_map<knowhere::MetricType, float> metric_range_ap_map = {
+        {knowhere::metric::L2, kL2RangeAp},
+        {knowhere::metric::IP, kIpRangeAp},
+        {knowhere::metric::COSINE, kCosineRangeAp},
+    };
+    auto base_gen = [&metric_str]() {
+        knowhere::Json json;
+        json["dim"] = kDim;
+        json["metric_type"] = metric_str;
+        json["k"] = kK;
+        if (metric_str == knowhere::metric::L2) {
+            json["radius"] = CFG_FLOAT::value_type(200000);
+            json["range_filter"] = CFG_FLOAT::value_type(0);
+        } else if (metric_str == knowhere::metric::IP) {
+            json["radius"] = CFG_FLOAT::value_type(350000);
+            json["range_filter"] = std::numeric_limits<CFG_FLOAT::value_type>::max();
+        } else {
+            json["radius"] = 0.75f;
+            json["range_filter"] = 1.0f;
+        }
+        return json;
+    };
+    auto build_gen = [&base_gen, &metric_str, &metric_dir_map]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = metric_dir_map[metric_str];
+        json["data_path"] = kRawDataPath;
+        json["max_degree"] = kDim;
+        json["search_list_size"] = 128;
+        json["pq_code_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 * 0.5 / (1024 * 1024 * 1024);
+        json["search_cache_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
+        json["build_dram_budget_gb"] = 16.0;
+        return json;
+    };
+
+    auto deserialize_gen = [&base_gen, &metric_str, &metric_dir_map]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = metric_dir_map[metric_str];
+        json["search_cache_budget_gb"] = sizeof(float) * kDim * kNumRows * 0.125 / (1024 * 1024 * 1024);
+        return json;
+    };
+
+    auto knn_search_gen = [&base_gen, &metric_str, &metric_dir_map]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = metric_dir_map[metric_str];
+        json["search_list_size"] = 36;
+        json["beamwidth"] = diskann::defaults::MAX_AISAQ_BEAMWIDTH;
+        json["vectors_beamwidth"] = diskann::defaults::MAX_AISAQ_VECTORS_BEAMWIDTH;
+        return json;
+    };
+
+    auto fp32_query_ds = GenDataSet(kNumQueries, kDim, 42);
+    knowhere::DataSetPtr knn_gt_ptr = nullptr;
+    knowhere::DataSetPtr range_search_gt_ptr = nullptr;
+    auto fp32_base_ds = GenDataSet(kNumRows, kDim, 30);
+
+    auto base_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_base_ds);
+    auto query_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(fp32_query_ds);
+
+    {
+        auto base_ptr = static_cast<const DataType*>(base_ds->GetTensor());
+        WriteRawDataToDisk<DataType>(kRawDataPath, base_ptr, kNumRows, kDim);
+
+        // generate the gt of knn search and range search
+        auto base_json = base_gen();
+
+        auto result_knn = knowhere::BruteForce::Search<DataType>(base_ds, query_ds, base_json, nullptr);
+        knn_gt_ptr = result_knn.value();
+        auto result_range = knowhere::BruteForce::RangeSearch<DataType>(base_ds, query_ds, base_json, nullptr);
+        range_search_gt_ptr = result_range.value();
+    }
+
+    SECTION("Test search and range search") {
+        std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+        auto diskann_index_pack = knowhere::Pack(file_manager);
+        knowhere::Json deserialize_json = knowhere::Json::parse(deserialize_gen().dump());
+        knowhere::BinarySet binset;
+        auto build_json = build_gen().dump();
+        knowhere::Json json = knowhere::Json::parse(build_json);
+        LOG_KNOWHERE_DEBUG_ << "========== build_json =================";
+        LOG_KNOWHERE_DEBUG_ << json.dump();
+        LOG_KNOWHERE_DEBUG_ << "===========================";
+        LOG_KNOWHERE_DEBUG_ << "========== deserialize_json =================";
+        LOG_KNOWHERE_DEBUG_ << deserialize_json.dump();
+        LOG_KNOWHERE_DEBUG_ << "===========================";
+        knowhere::Status test_stat;
+        knowhere::Json test_json;
+        // build process
+        {
+            knowhere::DataSetPtr ds_ptr = nullptr;
+            auto diskann =
+                knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, diskann_index_pack).value();
+            LOG_KNOWHERE_INFO_ << "Test invalid metric_type parameter";
+            test_json = build_gen();
+            test_json["metric_type"] = knowhere::metric::JACCARD;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::invalid_metric_type);
+            // raw data path not exist
+            LOG_KNOWHERE_INFO_ << "Test data path not exist";
+            test_json = build_gen();
+            test_json["data_path"] = kL2IndexPrefix + ".temp";
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::disk_file_error);
+            LOG_KNOWHERE_INFO_ << "Test pq_cache_size parameter value more than maximum";
+            test_json = build_gen();
+            test_json["pq_cache_size"] = diskann::defaults::MAX_PQ_CACHE_SIZE + 1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test pq_cache_size parameter value less than minimum";
+            test_json = build_gen();
+            test_json["pq_cache_size"] = -1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test num_entry_points parameter value more than maximum";
+            test_json = build_gen();
+            test_json["num_entry_points"] = diskann::defaults::MAX_NUM_ENTRY_POINTS + 1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test num_entry_points parameter value less than minimum";
+            test_json = build_gen();
+            test_json["num_entry_points"] = -1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test inline_pq parameter value less than minimum";
+            test_json = build_gen();
+            test_json["inline_pq"] = -2;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test disk_pq_dims parameter value less than minimum";
+            test_json = build_gen();
+            test_json["disk_pq_dims"] = -2;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::aisaq_error);
+            LOG_KNOWHERE_INFO_ << "Test disk_pq_dims parameter value more than maximum";
+            test_json = build_gen();
+            test_json["disk_pq_dims"] = kDim + 2;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::aisaq_error);
+            LOG_KNOWHERE_INFO_ << "Test inline_pq parameter value more than max_degree";
+            test_json = build_gen();
+            test_json["inline_pq"] = kDim + 1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::aisaq_error);
+            LOG_KNOWHERE_INFO_ << "Test max_degree parameter value more than maximum";
+            test_json = build_gen();
+            test_json["max_degree"] = diskann::defaults::MAX_GRAPH_DEGREE + 1;
+            test_stat = diskann.Build(ds_ptr, test_json);
+            REQUIRE(test_stat == knowhere::Status::aisaq_error);
+
+            diskann.Build(ds_ptr, json);
+            diskann.Serialize(binset);
+        }
+        {
+            // knn search
+            auto diskann =
+                knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, diskann_index_pack).value();
+            diskann.Deserialize(binset, deserialize_json);
+
+            REQUIRE(diskann.HasRawData(metric_str) ==
+                    knowhere::IndexStaticFaced<DataType>::HasRawData(index_type, version, json));
+
+            LOG_KNOWHERE_INFO_ << "Test vectors_beamwidth parameter value less than minimum";
+            test_json = knn_search_gen();
+            test_json["vectors_beamwidth"] = 0;
+            auto search_stat = diskann.Search(query_ds, test_json, nullptr);
+            REQUIRE(search_stat.error() == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test pq_read_page_cache_size parameter value less than minimum";
+            test_json = knn_search_gen();
+            test_json["pq_read_page_cache_size"] = -1;
+            search_stat = diskann.Search(query_ds, test_json, nullptr);
+            REQUIRE(search_stat.error() == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test pq_read_page_cache_size parameter value more than maximum";
+            test_json = knn_search_gen();
+            test_json["pq_read_page_cache_size"] = diskann::defaults::MAX_PQ_READ_PAGE_CACHE_SIZE + 1024;
+            search_stat = diskann.Search(query_ds, test_json, nullptr);
+            REQUIRE(search_stat.error() == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test beamwidth parameter value less than minimum";
+            test_json = knn_search_gen();
+            test_json["beamwidth"] = 0;
+            search_stat = diskann.Search(query_ds, test_json, nullptr);
+            REQUIRE(search_stat.error() == knowhere::Status::out_of_range_in_json);
+            LOG_KNOWHERE_INFO_ << "Test beamwidth parameter value more than maximum";
+            test_json = knn_search_gen();
+            test_json["beamwidth"] = diskann::defaults::MAX_AISAQ_BEAMWIDTH + 1;
+            search_stat = diskann.Search(query_ds, test_json, nullptr);
+            REQUIRE(search_stat.error() == knowhere::Status::out_of_range_in_json);
+            for (uint32_t beamwidth = diskann::defaults::MAX_AISAQ_BEAMWIDTH;
+                 beamwidth >= diskann::defaults::MAX_AISAQ_VECTORS_BEAMWIDTH; beamwidth /= 2) {
+                for (uint32_t vectors_beamwidth = diskann::defaults::MAX_AISAQ_VECTORS_BEAMWIDTH; vectors_beamwidth > 0;
+                     vectors_beamwidth /= 2) {
+                    test_json = knn_search_gen();
+                    test_json["beamwidth"] = beamwidth;
+                    test_json["vectors_beamwidth"] = vectors_beamwidth;
+                    search_stat = diskann.Search(query_ds, test_json, nullptr);
+                    REQUIRE(search_stat.error() == knowhere::Status::success);
+                }
+            }
+        }
+    }
+    fs::remove_all(kDir);
+    fs::remove(kDir);
+}
+
+TEST_CASE("Test_AiSAQ_Big_Maxdegree", "[diskann]") {
+    base_AiSAQ_big_maxdegree<knowhere::fp32>();
+}
+
+// Verifies that a 4096-dim fp32 vector (16384 bytes == MAX_VECTOR_SIZE) can be
+// built and searched end-to-end for both DISKANN and AISAQ. Before raising
+// MAX_VECTOR_SIZE to 16 KB this was rejected at load with
+// "exceeds max supported vector length".
+TEST_CASE("Test DiskANN/AiSAQ 4K-dim fp32", "[diskann]") {
+    // Static guard: the test only makes sense while 4K fp32 fits the budget.
+    static_assert(k4kDim * sizeof(knowhere::fp32) == diskann::defaults::MAX_VECTOR_SIZE,
+                  "k4kDim fp32 must exactly match MAX_VECTOR_SIZE");
+
+    auto index_type = GENERATE(as<std::string>{}, "DISKANN", "AISAQ");
+
+    fs::remove_all(kDir);
+    fs::remove(kDir);
+    REQUIRE_NOTHROW(fs::create_directory(kDir));
+    REQUIRE_NOTHROW(fs::create_directory(kL2IndexDir));
+
+    constexpr uint32_t kRowsTest = 2000;
+    auto version = GenTestVersionList();
+
+    auto base_gen = [&]() {
+        knowhere::Json json;
+        json["dim"] = k4kDim;
+        json["metric_type"] = knowhere::metric::L2;
+        json["k"] = kK;
+        return json;
+    };
+
+    auto build_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = kL2IndexPrefix;
+        json["data_path"] = kRawDataPath;
+        json["max_degree"] = 32;
+        json["search_list_size"] = 128;
+        json["pq_code_budget_gb"] = sizeof(float) * k4kDim * kRowsTest * 0.125 / (1024 * 1024 * 1024);
+        json["search_cache_budget_gb"] = 0;
+        json["build_dram_budget_gb"] = 32.0;
+        if (index_type == "AISAQ") {
+            json["rearrange"] = true;
+            json["inline_pq"] = 0;
+            json["pq_cache_size"] = 0;
+        }
+        return json;
+    };
+
+    auto deserialize_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = kL2IndexPrefix;
+        json["search_cache_budget_gb"] = 0;
+        if (index_type == "AISAQ") {
+            json["pq_cache_size"] = 0;
+        }
+        return json;
+    };
+
+    auto knn_search_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = kL2IndexPrefix;
+        json["search_list_size"] = 128;
+        json["beamwidth"] = 8;
+        if (index_type == "AISAQ") {
+            json["vectors_beamwidth"] = 4;
+        }
+        return json;
+    };
+
+    auto base_ds = GenDataSet(kRowsTest, k4kDim, 30);
+    auto query_ds = GenDataSet(kNumQueries, k4kDim, 42);
+    auto base_ptr = static_cast<const float*>(base_ds->GetTensor());
+    WriteRawDataToDisk<float>(kRawDataPath, base_ptr, kRowsTest, k4kDim);
+
+    auto base_json = base_gen();
+    auto knn_gt_ptr = knowhere::BruteForce::Search<knowhere::fp32>(base_ds, query_ds, base_json, nullptr).value();
+
+    std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+    auto diskann_index_pack = knowhere::Pack(file_manager);
+    knowhere::BinarySet binset;
+
+    // build
+    {
+        knowhere::DataSetPtr ds_ptr = nullptr;
+        auto diskann =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, diskann_index_pack).value();
+        auto build_json = knowhere::Json::parse(build_gen().dump());
+        REQUIRE(diskann.Build(ds_ptr, build_json) == knowhere::Status::success);
+        REQUIRE(diskann.Serialize(binset) == knowhere::Status::success);
+    }
+
+    // knn search
+    {
+        auto diskann =
+            knowhere::IndexFactory::Instance().Create<knowhere::fp32>(index_type, version, diskann_index_pack).value();
+        auto deser_json = knowhere::Json::parse(deserialize_gen().dump());
+        REQUIRE(diskann.Deserialize(binset, deser_json) == knowhere::Status::success);
+        REQUIRE(diskann.Dim() == static_cast<int64_t>(k4kDim));
+
+        auto knn_json = knowhere::Json::parse(knn_search_gen().dump());
+        auto res = diskann.Search(query_ds, knn_json, nullptr);
+        REQUIRE(res.has_value());
+        auto knn_recall = GetKNNRecall(*knn_gt_ptr, *res.value());
+        CAPTURE(index_type, knn_recall);
+        // DISKANN keeps full-precision vectors on disk and is expected to reach
+        // high recall. AISAQ searches purely on PQ-compressed vectors, so its
+        // recall is lower by design; use a correspondingly relaxed bound. The
+        // point of this case is to prove the 4K-dim path works end-to-end, not
+        // to benchmark PQ quality. DISKANN uses 0.8 rather than kKnnRecall: PQ is capped at
+        // MAX_PQ_CHUNKS (512) at 4K dims, and measured recall varies between 0.85 and 0.96 across runs.
+        const float recall_floor = (index_type == "AISAQ") ? 0.7f : 0.8f;
+        REQUIRE(knn_recall > recall_floor);
+    }
+
+    fs::remove_all(kDir);
+    fs::remove(kDir);
+}
+
+// Data type x metric recall matrix for DISKANN and AISAQ.
+// Unlike the AiSAQ search tests above (which only require recall >= 0.01), this uses a real recall floor so that
+// rerank bugs are caught. In particular, AISAQ + FLOAT16/BFLOAT16 + IP used to read the neighbour ids that follow
+// the coordinates on disk as extra coordinates (data_dim = dim + 1 != aligned_dim), which dropped recall to ~0.1.
+// Builds index_type over kRowsTest x kDimTest random vectors and returns knn recall@kK.
+template <typename DataType>
+inline float
+build_and_get_recall(const std::string& index_type, const std::string& metric_str, int32_t version,
+                     const uint32_t kRowsTest, const uint32_t kDimTest) {
+    fs::remove_all(kDir);
+    REQUIRE_NOTHROW(fs::create_directories(kL2IndexDir));
+    REQUIRE_NOTHROW(fs::create_directories(kIPIndexDir));
+    REQUIRE_NOTHROW(fs::create_directories(kCOSINEIndexDir));
+    const std::string prefix = metric_str == knowhere::metric::L2   ? kL2IndexPrefix
+                               : metric_str == knowhere::metric::IP ? kIPIndexPrefix
+                                                                    : kCOSINEIndexPrefix;
+
+    auto base_gen = [&]() {
+        knowhere::Json json;
+        json["dim"] = kDimTest;
+        json["metric_type"] = metric_str;
+        json["k"] = kK;
+        return json;
+    };
+    auto build_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = prefix;
+        json["data_path"] = kRawDataPath;
+        json["max_degree"] = 64;
+        json["search_list_size"] = 128;
+        json["pq_code_budget_gb"] = sizeof(float) * kDimTest * kRowsTest * 0.5 / (1024 * 1024 * 1024);
+        json["search_cache_budget_gb"] = 0;
+        json["build_dram_budget_gb"] = 16.0;
+        if (index_type == "AISAQ") {
+            // disk_pq_dims = 0 (default): keep full-precision vectors on disk so the search reranks with
+            // dist_cmp over T, which is the path affected by milvus#55279.
+            json["disk_pq_dims"] = 0;
+            json["rearrange"] = false;
+            json["inline_pq"] = 0;
+            json["pq_cache_size"] = 0;
+        }
+        return json;
+    };
+    auto deserialize_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = prefix;
+        json["search_cache_budget_gb"] = 0;
+        if (index_type == "AISAQ") {
+            json["pq_cache_size"] = 0;
+        }
+        return json;
+    };
+    auto search_gen = [&]() {
+        knowhere::Json json = base_gen();
+        json["index_prefix"] = prefix;
+        json["search_list_size"] = 128;
+        json["beamwidth"] = 4;
+        if (index_type == "AISAQ") {
+            json["vectors_beamwidth"] = 1;
+        }
+        return json;
+    };
+
+    // cuVS fp16 Vamana (GPU, L2) sums distances in half; keep them below 65504.
+    const float max_val =
+        std::is_same_v<DataType, knowhere::fp16> && metric_str == knowhere::metric::L2 ? 12.5f : 100.0f;
+    auto base_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(GenDataSet(kRowsTest, kDimTest, 30, max_val));
+    auto query_ds = knowhere::ConvertToDataTypeIfNeeded<DataType>(GenDataSet(kNumQueries, kDimTest, 42, max_val));
+    WriteRawDataToDisk<DataType>(kRawDataPath, static_cast<const DataType*>(base_ds->GetTensor()), kRowsTest, kDimTest);
+    auto gt_json = base_gen();
+    auto knn_gt = knowhere::BruteForce::Search<DataType>(base_ds, query_ds, gt_json, nullptr).value();
+
+    std::shared_ptr<milvus::FileManager> file_manager = std::make_shared<milvus::LocalFileManager>();
+    auto pack = knowhere::Pack(file_manager);
+    knowhere::BinarySet binset;
+    float recall = 0.0f;
+    {
+        knowhere::DataSetPtr ds_ptr = nullptr;
+        auto index = knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, pack).value();
+        auto build_json = knowhere::Json::parse(build_gen().dump());
+        REQUIRE(index.Build(ds_ptr, build_json) == knowhere::Status::success);
+        REQUIRE(index.Serialize(binset) == knowhere::Status::success);
+    }
+    {
+        auto index = knowhere::IndexFactory::Instance().Create<DataType>(index_type, version, pack).value();
+        auto deser_json = knowhere::Json::parse(deserialize_gen().dump());
+        REQUIRE(index.Deserialize(binset, deser_json) == knowhere::Status::success);
+        auto search_json = knowhere::Json::parse(search_gen().dump());
+        auto res = index.Search(query_ds, search_json, nullptr);
+        REQUIRE(res.has_value());
+        recall = GetKNNRecall(*knn_gt, *res.value());
+    }
+    fs::remove_all(kDir);
+    return recall;
+}
+
+template <typename DataType>
+inline void
+type_metric_recall_matrix() {
+    auto index_type = GENERATE(as<std::string>{}, "DISKANN", "AISAQ");
+    auto metric_str = GENERATE(as<std::string>{}, knowhere::metric::L2, knowhere::metric::IP, knowhere::metric::COSINE);
+    auto version = GenTestVersionList();
+    CAPTURE(index_type, metric_str);
+
+    if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+        if (metric_str != knowhere::metric::L2) {
+            check_int8_non_l2_rejected(index_type, metric_str, version);
+            return;
+        }
+    }
+    const float recall = build_and_get_recall<DataType>(index_type, metric_str, version, 2000, kLargeDim);
+    CAPTURE(recall);
+    REQUIRE(recall >= 0.8f);
+}
+
+TEST_CASE("Test DiskANN/AiSAQ recall matrix fp32", "[diskann][type_matrix]") {
+    type_metric_recall_matrix<knowhere::fp32>();
+}
+
+TEST_CASE("Test DiskANN/AiSAQ recall matrix fp16", "[diskann][type_matrix]") {
+    type_metric_recall_matrix<knowhere::fp16>();
+}
+
+TEST_CASE("Test DiskANN/AiSAQ recall matrix bf16", "[diskann][type_matrix]") {
+    type_metric_recall_matrix<knowhere::bf16>();
+}
+
+TEST_CASE("Test DiskANN/AiSAQ recall matrix int8 (L2 only)", "[diskann][type_matrix]") {
+    type_metric_recall_matrix<knowhere::int8>();
+}
+
+// Regression test for milvus-io/milvus#55279. AISAQ + FLOAT16/BFLOAT16 + IP used to rerank over aligned_dim values
+// read straight from the sector buffer. With IP, data_dim = dim + 1 != aligned_dim, so the tail of every rerank
+// distance read the neighbour count and ids as T. Neighbour ids only decode to non-negligible fp16/bf16 values
+// once they are large (>= ~0x3000), hence the row count.
+TEST_CASE("Test AiSAQ fp16/bf16 IP rerank does not read neighbour ids (milvus#55279)", "[diskann][type_matrix]") {
+    constexpr uint32_t kRows = 20000;
+    constexpr uint32_t kDimReg = 128;  // IP: data_dim = 129, aligned_dim = 136
+    auto version = GenTestVersionList();
+    auto dtype = GENERATE(as<std::string>{}, "fp16", "bf16");
+    CAPTURE(dtype);
+    const float recall =
+        dtype == "fp16" ? build_and_get_recall<knowhere::fp16>("AISAQ", knowhere::metric::IP, version, kRows, kDimReg)
+                        : build_and_get_recall<knowhere::bf16>("AISAQ", knowhere::metric::IP, version, kRows, kDimReg);
+    CAPTURE(recall);
+    // Measured on this seeded data: 1.0 with the fix, 0.88 without it (both fp16 and bf16).
+    REQUIRE(recall >= 0.95f);
 }

@@ -277,10 +277,10 @@ std::vector<bool> PQFlashAisaqIndex<T>::read_nodes(
     }
 
     // borrow thread data and issue reads
-    ThreadData<T> this_thread_data = this->thread_data.pop();
+    ThreadData this_thread_data = thread_data.pop();
     while (this_thread_data.scratch.sector_scratch == nullptr) {
-        this->thread_data.wait_for_push_notify();
-        this_thread_data = this->thread_data.pop();
+        thread_data.wait_for_push_notify();
+        this_thread_data = thread_data.pop();
     }
 
     auto ctx = this->reader->get_ctx();
@@ -308,8 +308,8 @@ std::vector<bool> PQFlashAisaqIndex<T>::read_nodes(
     aligned_free(buf);
 
     // return thread data
-    this->thread_data.push(this_thread_data);
-    this->thread_data.push_notify_all();
+    thread_data.push(this_thread_data);
+    thread_data.push_notify_all();
     this->reader->put_ctx(ctx);
     return retval;
 }
@@ -358,7 +358,7 @@ uint64_t PQFlashAisaqIndex<T>::aisaq_cal_size() {
     _u64 index_mem_size = 0;
     index_mem_size += sizeof(*this);
     // thread data size:
-    index_mem_size += (_u64) this->thread_data.size() * aisaq_get_thread_data_size();
+    index_mem_size += (_u64) thread_data.size() * aisaq_get_thread_data_size();
     // get cache size:
     auto num_cached_nodes = this->coord_cache.size();
     index_mem_size +=
@@ -421,9 +421,19 @@ int PQFlashAisaqIndex<T>::aisaq_load_mediods_pq(uint32_t max_ios, AisaqPQReaderC
         aisaq_medoids_pq_vectors_buff_array[i] = _aisaq_medoids_pq_vectors_buff + (i *  this->n_chunks);
     }
 
+    /* pq vectors file is rearranged, read medoids pq vectors by their rearranged ids */
+    uint32_t *medoids_read_ids = this->medoids.get();
+    std::unique_ptr<uint32_t[]> rearranged_medoids;
+    if (_aisaq_rearrange_vectors_during_search) {
+        rearranged_medoids = std::make_unique<uint32_t[]>(this->num_medoids);
+        diskann::aisaq_rearrange_ids(rearranged_medoids.get(), this->medoids.get(), this->num_medoids,
+                                     _aisaq_rearranged_vectors_map.get());
+        medoids_read_ids = rearranged_medoids.get();
+    }
+
     /* load medoids pq vectors from media */
     if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
-                            this->medoids.get(), this->num_medoids,
+                            medoids_read_ids, this->num_medoids,
                             this->n_chunks * sizeof(uint8_t),
                             aisaq_medoids_pq_vectors_buff_array) != 0) {
         LOG_KNOWHERE_ERROR_ << "failed to read medoids pq vectors";
@@ -453,8 +463,17 @@ int PQFlashAisaqIndex<T>::aisaq_load_entry_points_pq(uint32_t max_ios, std::stri
     for (uint32_t i = 0 ; i < _aisaq_num_entry_points; i++) {
         aisaq_entry_points_pq_vectors_buff_array[i] = _aisaq_entry_points_pq_vectors_buff + (i *  this->n_chunks);
     }
+    /* pq vectors file is rearranged, read entry points pq vectors by their rearranged ids */
+    uint32_t *entry_points_read_ids = _aisaq_entry_points.get();
+    std::unique_ptr<uint32_t[]> rearranged_entry_points;
+    if (_aisaq_rearrange_vectors_during_search) {
+        rearranged_entry_points = std::make_unique<uint32_t[]>(_aisaq_num_entry_points);
+        diskann::aisaq_rearrange_ids(rearranged_entry_points.get(), _aisaq_entry_points.get(),
+                                     _aisaq_num_entry_points, _aisaq_rearranged_vectors_map.get());
+        entry_points_read_ids = rearranged_entry_points.get();
+    }
     if (aisaq_read_pq_vectors(*_aisaq_pq_vectors_reader, ctx, max_ios,
-                                _aisaq_entry_points.get(),
+                                entry_points_read_ids,
                                 _aisaq_num_entry_points,
                                 this->n_chunks * sizeof(uint8_t),
                                 aisaq_entry_points_pq_vectors_buff_array) != 0) {
@@ -973,6 +992,12 @@ int PQFlashAisaqIndex<T>::aisaq_load_from_separate_paths(
     // will change later if we use PQ on disk or if we are using
     // inner product without PQ
     this->disk_bytes_per_point = this->data_dim * sizeof(T);
+    if (this->disk_bytes_per_point > diskann::defaults::MAX_VECTOR_SIZE) {
+        std::stringstream stream;
+        stream << "Error: loaded index full vector size: " << this->disk_bytes_per_point << " exceeds maximal vector: " << diskann::defaults::MAX_VECTOR_SIZE << std::endl;
+        throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
     this->aligned_dim = ROUND_UP(pq_file_dim, 8);
 
     size_t npts_u64, nchunks_u64;
@@ -1059,6 +1084,12 @@ int PQFlashAisaqIndex<T>::aisaq_load_from_separate_paths(
                            << ". Will not output it at search time.";
     }
 
+    if (this->max_node_len > diskann::defaults::MAX_NODE_LEN) {
+        std::stringstream stream;
+        stream << "Error: loaded index max node: " << this->max_node_len << " exceeds maximal node: " << diskann::defaults::MAX_NODE_LEN << std::endl;
+        throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
     READ_U64(index_metadata, this->_reorder_data_exists);
     uint64_t __md_file_size, __md_max_degree, __md_rearranged_index;
     READ_U64(index_metadata, __md_file_size);        /* file_size */
@@ -1075,7 +1106,7 @@ int PQFlashAisaqIndex<T>::aisaq_load_from_separate_paths(
     }
     _aisaq_rearranged_index = __md_rearranged_index != 0;
     if (!_aisaq_rearranged_index) {
-        if (file_exists(diskann::get_index_rearranged_filename(index_prefix)) && 
+        if (file_exists(diskann::get_index_rearranged_filename(index_prefix)) &&
             file_exists(diskann::get_pq_compressed_rearranged_filename(index_prefix)) ) {
             _aisaq_rearrange_vectors_during_search = true;
         }
@@ -1137,6 +1168,7 @@ int PQFlashAisaqIndex<T>::aisaq_load_from_separate_paths(
     std::string index_fname(this->disk_index_file);
     this->reader->open(index_fname);
     setup_thread_data(num_threads);
+    this->load_flag = true;
     this->max_nthreads = num_threads;
 
     if (file_exists(medoids_file)) {
@@ -1299,16 +1331,16 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
             "Beamwidth can not be higher than defaults::MAX_N_SECTOR_READS", -1,
             __FUNCSIG__, __FILE__, __LINE__);
 
-    ThreadData<T> data = this->thread_data.pop();
+    ThreadData data = thread_data.pop();
     while (data.scratch.sector_scratch == nullptr) {
-        this->thread_data.wait_for_push_notify();
-        data = this->thread_data.pop();
+        thread_data.wait_for_push_notify();
+        data = thread_data.pop();
     }
     auto query_norm_opt = this->init_thread_data(data, query1);
     if (!query_norm_opt.has_value()) {
         // return an empty answer when calcu a zero point
-        this->thread_data.push(data);
-        this->thread_data.push_notify_all();
+        thread_data.push(data);
+        thread_data.push_notify_all();
         return;
     }
     float query_norm = query_norm_opt.value();
@@ -1332,8 +1364,8 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
          * thread_data notification below acquires it right after */
         this->aisaq_thread_data.push(aisaq_data);
         this->aisaq_thread_data.push_notify_all();
-        this->thread_data.push(data);
-        this->thread_data.push_notify_all();
+        thread_data.push(data);
+        thread_data.push_notify_all();
         this->reader->put_ctx(ctx);
     };
     auto ctx_pool = AioContextPool::GetGlobalAioPool();
@@ -1386,11 +1418,11 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
     aisaq_data.full_retset.clear();
     // copy query to thread specific aligned and allocated memory (for distance
     // calculations we need aligned data)
-    T *aligned_query_T = query_scratch->aligned_query_T;
+    T *aligned_query_T = (T *)query_scratch->aligned_query_T;
     float *query_float = query_scratch->aligned_query_float;
 
     // pointers to buffers for data
-    T *data_buf = query_scratch->coord_scratch;
+    T *data_buf = (T *)query_scratch->coord_scratch;
 #if defined(__ARM_NEON) && defined(__aarch64__)
     __builtin_prefetch(data_buf, 1, 3);
 #else
@@ -1657,8 +1689,10 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
                 node_fp_coords = offset_to_node_coords(node_disk_buf);
                 nnbrs = *nhood_buf;
                 node_nbrs = (nhood_buf + 1);
-                if ((uint64_t)node_fp_coords & 0x1fllu) {
-                    /* Copy only if not aligned to 32 */
+                if (((uint64_t)node_fp_coords & 0x1fllu) ||
+                    this->data_dim != this->aligned_dim) {
+                    /* Copy if not aligned to 32, or if the distance would
+                     * read past the coordinates (aligned_dim > data_dim) */
                     memcpy(data_buf, node_fp_coords,
                            this->disk_bytes_per_point);
                     node_fp_coords = data_buf;
@@ -1814,6 +1848,14 @@ void PQFlashAisaqIndex<T>::aisaq_cached_beam_search(
             }
         }
         free_ids.clear();
+        //the best way here is to remove the oldest item.
+        //we remove here the first in the iterator which means random since it's a map
+        while(aisaq_data.aisaq_scratch_mem_offset.size() < beam_width) {
+            auto it = frontier_items.begin();
+            aisaq_data.aisaq_scratch_mem_offset.push_back(it.value() - sector_scratch);
+            frontier_items.erase(it);
+        }
+
         if (stats != nullptr) {
             stats->cpu_us += (float)cpu_timer.elapsed();
         }
@@ -2086,6 +2128,7 @@ void AisaqPQDataGetter::aggregate_pq_coords(const unsigned* ids, const _u64 n_id
 }
 
 template class PQFlashAisaqIndex<float>;
+template class PQFlashAisaqIndex<int8_t>;
 template class PQFlashAisaqIndex<knowhere::fp16>;
 template class PQFlashAisaqIndex<knowhere::bf16>;
 
