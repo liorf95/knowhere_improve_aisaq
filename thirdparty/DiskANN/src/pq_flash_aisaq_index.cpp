@@ -1919,7 +1919,7 @@ void PQFlashAisaqIndex<T>::aisaq_load_cache_list(std::vector<uint32_t> &node_lis
         this->nhood_cache_buf =
             std::make_unique<unsigned[]>(num_cached_nodes * (this->max_degree + 1));
         memset(this->nhood_cache_buf.get(), 0,
-               num_cached_nodes * (this->max_degree + 1));
+               num_cached_nodes * (this->max_degree + 1) * sizeof(unsigned));
     }
 
     // Allocate space for coordinate cache
