@@ -99,6 +99,50 @@ TEST_CASE("Test Kmeans SetCentroids Transfer", "[cluster]") {
     }
 }
 
+namespace {
+// Assigns three batches of six vectors each, every batch at one of the three centroids (input sorted by cluster),
+// and returns the cluster ids.
+std::vector<uint32_t>
+AssignSortedBatches(knowhere::Cluster<knowhere::ClusterNode>& cluster) {
+    constexpr int64_t dim = 4;
+    std::vector<float> centroids = {0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 20.0f, 0.0f, 0.0f, 0.0f};
+    REQUIRE(cluster.SetCentroids(*knowhere::GenDataSet(3, dim, centroids.data())) == knowhere::Status::success);
+    std::vector<uint32_t> ids;
+    for (int c = 0; c < 3; c++) {
+        std::vector<float> batch(6 * dim, 0.0f);
+        for (int i = 0; i < 6; i++) {
+            batch[i * dim] = 10.0f * c;
+        }
+        auto res = cluster.Assign(*knowhere::GenDataSet(6, dim, batch.data()));
+        REQUIRE(res.has_value());
+        auto out = reinterpret_cast<const uint32_t*>(res.value()->GetTensor());
+        ids.insert(ids.end(), out, out + 6);
+    }
+    return ids;
+}
+}  // namespace
+
+TEST_CASE("Test Kmeans Balanced Assignment Caps By Total Rows", "[cluster]") {
+    // max_ratio 1.0: the cap is the average cluster size. With the running cap, the first batch (6 vectors, all
+    // nearest to cluster 0) is capped at 6 / 3 = 2 per cluster, so 4 of its vectors spill into clusters 1 and 2.
+    auto running = knowhere::ClusterFactory::Instance()
+                       .Create<knowhere::fp32>("KMEANS", knowhere::Json{{"max_ratio", 1.0}})
+                       .value();
+    auto spilled = AssignSortedBatches(running);
+    REQUIRE(std::count(spilled.begin(), spilled.begin() + 6, 0u) == 2);
+
+    // With total_rows 18 the cap is 18 / 3 = 6 from the first call on: every vector stays in its nearest cluster.
+    auto capped = knowhere::ClusterFactory::Instance()
+                      .Create<knowhere::fp32>("KMEANS", knowhere::Json{{"max_ratio", 1.0}, {"total_rows", 18}})
+                      .value();
+    auto ids = AssignSortedBatches(capped);
+    std::vector<uint32_t> expected;
+    for (uint32_t c = 0; c < 3; c++) {
+        expected.insert(expected.end(), 6, c);
+    }
+    REQUIRE(ids == expected);
+}
+
 TEST_CASE("Test Kmeans SetCentroids Assignment Consistency", "[cluster]") {
     constexpr int64_t rows = 6;
     constexpr int64_t dim = 4;
@@ -842,4 +886,84 @@ TEST_CASE("SuperKMeans subsampled training matches explicitly sampled input", "[
         REQUIRE(std::isfinite(actual.iteration_stats[i].obj));
         REQUIRE(actual.iteration_stats[i].obj == Catch::Approx(reference.iteration_stats[i].obj).epsilon(1e-5));
     }
+}
+// Metric handling of the KMEANS node: Train() and the creation config.
+namespace {
+std::vector<float>
+KmeansCentroidNorms(knowhere::Cluster<knowhere::ClusterNode>& cluster) {
+    auto cents = cluster.GetCentroids();
+    REQUIRE(cents.has_value());
+    const auto rows = cents.value()->GetRows();
+    const auto dim = cents.value()->GetDim();
+    const auto* p = static_cast<const float*>(cents.value()->GetTensor());
+    std::vector<float> norms;
+    for (int64_t i = 0; i < rows; i++) {
+        double n = 0;
+        for (int64_t j = 0; j < dim; j++) {
+            n += static_cast<double>(p[i * dim + j]) * p[i * dim + j];
+        }
+        norms.push_back(static_cast<float>(std::sqrt(n)));
+    }
+    return norms;
+}
+}  // namespace
+
+TEST_CASE("Test Kmeans honors the requested metric in Train", "[cluster][kmeans_metric]") {
+    constexpr int64_t rows = 4000, dim = 16, k = 4;
+    auto ds = GenDataSet(rows, dim, 11);  // uniform in [0, 100): centroids have a large norm unless normalized
+    auto train = [&](const std::string& metric) {
+        auto cluster =
+            knowhere::ClusterFactory::Instance().Create<knowhere::fp32>(knowhere::ClusterEnum::CLUSTER_KMEANS).value();
+        knowhere::Json cfg = {{"num_clusters", k},
+                              {"num_iter", 3},
+                              {"num_tries", 1},
+                              {"max_ratio", 0.0},
+                              {knowhere::meta::METRIC_TYPE, metric}};
+        auto res = cluster.Train(*ds, cfg);
+        return std::make_pair(std::move(cluster), res.has_value());
+    };
+
+    SECTION("L2 and IP train and keep unnormalized centroids") {
+        for (const auto& m : {knowhere::metric::L2, knowhere::metric::IP}) {
+            auto [cluster, ok] = train(m);
+            REQUIRE(ok);
+            for (float n : KmeansCentroidNorms(cluster)) {
+                REQUIRE(n > 10.0f);
+            }
+        }
+    }
+    SECTION("COSINE runs as IP over unit centroids") {
+        auto [cluster, ok] = train(knowhere::metric::COSINE);
+        REQUIRE(ok);
+        for (float n : KmeansCentroidNorms(cluster)) {
+            REQUIRE(n == Catch::Approx(1.0f).margin(1e-3));
+        }
+    }
+    SECTION("an unsupported metric is rejected") {
+        auto [cluster, ok] = train(knowhere::metric::HAMMING);
+        REQUIRE_FALSE(ok);
+    }
+}
+
+TEST_CASE("Test Kmeans metric from the creation config reaches Assign after SetCentroids", "[cluster][kmeans_metric]") {
+    // Centroids A = (1, 0), B = (5, 5), row (3, 0): L2 picks A (distance 4 against 29), IP picks B (3 against 15).
+    const float centroids[] = {1, 0, 5, 5};
+    const float row[] = {3, 0};
+    auto cents_ds = knowhere::GenDataSet(2, 2, static_cast<const void*>(centroids));
+    auto row_ds = knowhere::GenDataSet(1, 2, static_cast<const void*>(row));
+
+    auto assign = [&](const knowhere::Json& creation) {
+        auto cluster = knowhere::ClusterFactory::Instance().Create<knowhere::fp32>("KMEANS", creation).value();
+        REQUIRE(cluster.SetCentroids(*cents_ds) == knowhere::Status::success);
+        auto res = cluster.Assign(*row_ds);
+        REQUIRE(res.has_value());
+        return static_cast<const uint32_t*>(res.value()->GetTensor())[0];
+    };
+    REQUIRE(assign({{"max_ratio", 0.0}}) == 0);  // no metric: L2
+    REQUIRE(assign({{"max_ratio", 0.0}, {knowhere::meta::METRIC_TYPE, knowhere::metric::L2}}) == 0);
+    REQUIRE(assign({{"max_ratio", 0.0}, {knowhere::meta::METRIC_TYPE, knowhere::metric::IP}}) == 1);
+
+    auto bad = knowhere::ClusterFactory::Instance().Create<knowhere::fp32>(
+        "KMEANS", knowhere::Json{{knowhere::meta::METRIC_TYPE, knowhere::metric::HAMMING}});
+    REQUIRE_FALSE(bad.has_value());
 }

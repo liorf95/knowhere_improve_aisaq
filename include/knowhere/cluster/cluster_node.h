@@ -70,6 +70,12 @@ class ClusterNode : public Object {
         return Status::not_implemented;
     }
 
+    // Applies creation-time parameters (see ClusterFactory::Create with a Json). Default: none are supported.
+    virtual Status
+    Configure(const Config& /*cfg*/) {
+        return Status::not_implemented;
+    }
+
     virtual ~ClusterNode() {
     }
 };

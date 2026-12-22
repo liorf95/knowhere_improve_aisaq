@@ -88,6 +88,26 @@ class FaissKmeansClusterNode : public ClusterNode {
         build_pool_ = ThreadPool::GetGlobalBuildThreadPool();
     }
 
+    // Parameters from creation (ClusterFactory::Create with a config): max_ratio and total_rows, used by every
+    // later assignment, also after SetCentroids(). A max_ratio in a Train() config overrides max_ratio.
+    Status
+    Configure(const Config& cfg) override {
+        auto kmeans_conf = static_cast<const KmeansConfig&>(cfg);
+        if (kmeans_conf.metric_type.has_value()) {
+            if (!CheckMetric(kmeans_conf.metric_type.value())) {
+                return Status::invalid_metric_type;
+            }
+            metric_ = kmeans_conf.metric_type.value();
+        }
+        if (kmeans_conf.max_ratio.has_value()) {
+            max_ratio_ = kmeans_conf.max_ratio.value();
+        }
+        if (kmeans_conf.total_rows.has_value()) {
+            total_rows_ = (size_t)kmeans_conf.total_rows.value();
+        }
+        return Status::success;
+    }
+
     // kmeans train, return id_mapping
     // (rows, uint32_t* id_mapping)
     expected<DataSetPtr>
@@ -104,7 +124,7 @@ class FaissKmeansClusterNode : public ClusterNode {
             assign_started_ = true;
             points_per_cluster_total_.assign(clustering_->k, 0);
         }
-        auto result = AssignInternal(dataset, balance, score);
+        auto result = AssignInternal(dataset, balance, score, total_rows_);
         if (result.has_value()) {
             // Merge current batch into cumulative total
             for (size_t i = 0; i < (size_t)clustering_->k; i++) {
@@ -131,19 +151,21 @@ class FaissKmeansClusterNode : public ClusterNode {
     ~FaissKmeansClusterNode() override {
     }
 
-    inline bool
+    // L2 and IP, and COSINE as IP over unit-norm centroids.
+    static bool
     CheckMetric(const std::string& metric) {
-        if (metric != metric::L2 && metric != metric::IP) {
-            LOG_KNOWHERE_ERROR_ << "FaissKmeans currently only supports L2 and IP metric type" << std::endl;
+        if (metric != metric::L2 && metric != metric::IP && metric != metric::COSINE) {
+            LOG_KNOWHERE_ERROR_ << "FaissKmeans only supports L2, IP and COSINE metric types, got: " << metric;
             return false;
-        } else {
-            return true;
         }
+        return true;
     }
 
  private:
     expected<DataSetPtr>
-    AssignInternal(const DataSet& dataset, bool balance, size_t& score);
+    // total_rows: vectors the whole assignment covers (0 if unknown, and for scoring a training run), so the cap is
+    // max_ratio times the final average cluster size whatever the batch order.
+    AssignInternal(const DataSet& dataset, bool balance, size_t& score, size_t total_rows = 0);
     std::shared_ptr<faiss::Clustering> clustering_;
     std::unique_ptr<faiss::ProgressiveDimIndexFactory> index_factory_;
     std::shared_ptr<ThreadPool> search_pool_;
@@ -151,6 +173,10 @@ class FaissKmeansClusterNode : public ClusterNode {
     std::vector<size_t> points_per_cluster_;        // current batch counts (reset each call)
     std::vector<size_t> points_per_cluster_total_;  // cumulative counts from prior batches
     double max_ratio_ = 2.0;
+    std::string metric_ = metric::L2;
+    // From the creation config: vectors the whole assignment covers. 0 caps by the vectors assigned so far, which is
+    // far too low for the first calls when the input is sorted by cluster (the segments of an earlier clustering).
+    size_t total_rows_ = 0;
     bool assign_started_ = false;  // true after first Assign() call (post-training)
 };
 
@@ -160,15 +186,18 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
     auto kmeans_conf = static_cast<const KmeansConfig&>(cfg);
     const auto dim = dataset.GetDim();
     const auto num_rows = dataset.GetRows();
-    if (!CheckMetric(kmeans_conf.metric_type.value())) {
-        LOG_KNOWHERE_ERROR_ << "Invalid metric type: " << kmeans_conf.metric_type.value();
-        return expected<DataSetPtr>::Err(Status::invalid_metric_type, "Invalid metric type");
+    // The metric of this call, else the one of the creation config, else L2.
+    if (kmeans_conf.metric_type.has_value()) {
+        if (!CheckMetric(kmeans_conf.metric_type.value())) {
+            return expected<DataSetPtr>::Err(Status::invalid_metric_type, "Invalid metric type");
+        }
+        metric_ = kmeans_conf.metric_type.value();
     }
     if (!kmeans_conf.num_clusters.has_value()) {
         LOG_KNOWHERE_ERROR_ << "kmeans num_clusters is empty." << std::endl;
         return expected<DataSetPtr>::Err(Status::invalid_param_in_json, "kmeans num_clusters is empty");
     }
-    index_factory_ = std::make_unique<VariantProgressiveDimIndexFactory>(kmeans_conf.metric_type.value());
+    index_factory_ = std::make_unique<VariantProgressiveDimIndexFactory>(metric_);
     const auto num_clusters = kmeans_conf.num_clusters.value();
     std::shared_ptr<faiss::Clustering> previous_clustering = clustering_;
     if (previous_clustering &&
@@ -192,6 +221,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
     for (int i = 0; i < num_restarts; i++) {
         points_per_cluster_.resize(num_clusters);
         clustering_ = std::make_shared<faiss::Clustering>(dim, num_clusters);
+        clustering_->spherical = metric_ == metric::COSINE;
         if (previous_clustering) {
             clustering_->centroids = previous_clustering->centroids;
         }
@@ -203,7 +233,7 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
         clustering_->niter = kmeans_conf.num_iter.value();
 
         LOG_KNOWHERE_INFO_ << "start cluster training with " << num_rows << " vectors, num clusters: " << num_clusters
-                           << " metric type: " << kmeans_conf.metric_type.value();
+                           << " metric type: " << metric_;
         auto train_data = static_cast<const DataType*>(dataset.GetTensor());
         {
             {
@@ -263,7 +293,8 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
 
 template <typename DataType>
 expected<DataSetPtr>
-FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool balance, size_t& score) {
+FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool balance, size_t& score,
+                                                 size_t total_rows) {
     if (!clustering_) {
         LOG_KNOWHERE_ERROR_ << "Kmeans not prepared";
         return expected<DataSetPtr>::Err(Status::empty_index, "kmeans not loaded");
@@ -288,12 +319,12 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     // Always reset current batch counts
     std::fill(points_per_cluster_.begin(), points_per_cluster_.end(), 0);
 
-    // Compute cap based on total so far (prior batches) + this batch
+    // Cap based on the whole assignment's size when known, else on the total so far (prior batches) + this batch
     size_t already_assigned = 0;
     for (size_t c = 0; c < (size_t)clustering_->k; c++) {
         already_assigned += points_per_cluster_total_[c];
     }
-    size_t expected_total = already_assigned + num_rows;
+    size_t expected_total = std::max(already_assigned + num_rows, total_rows);
     size_t avg_points_per_cluster = std::max((size_t)1, expected_total / clustering_->k);
     size_t max_points_per_cluster = (size_t)(avg_points_per_cluster * max_ratio_);
     if (max_points_per_cluster == 0)
@@ -470,7 +501,7 @@ FaissKmeansClusterNode<DataType>::SetCentroids(const DataSet& dataset) {
         // -----------------------------
         // 2. CRITICAL: initialize factory (required by AssignInternal)
         // -----------------------------
-        index_factory_ = std::make_unique<VariantProgressiveDimIndexFactory>(metric::L2);
+        index_factory_ = std::make_unique<VariantProgressiveDimIndexFactory>(metric_);
 
         // -----------------------------
         // 3. reset per-cluster stats
