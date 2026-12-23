@@ -4,6 +4,8 @@
 #include <faiss/IndexFlat.h>
 
 #include <cmath>
+#include <limits>
+#include <utility>
 
 #include "cluster/kmeans/kmeans_config.h"
 #include "common/metric.h"
@@ -63,7 +65,7 @@ struct VariantProgressiveDimIndexFactory : public faiss::ProgressiveDimIndexFact
     ~VariantProgressiveDimIndexFactory() override {
     }
 
-    bool
+    [[nodiscard]] bool
     IsGpu() const {
 #ifdef KNOWHERE_WITH_CUVS
         return use_gpu_;
@@ -103,7 +105,7 @@ class FaissKmeansClusterNode : public ClusterNode {
             max_ratio_ = kmeans_conf.max_ratio.value();
         }
         if (kmeans_conf.total_rows.has_value()) {
-            total_rows_ = (size_t)kmeans_conf.total_rows.value();
+            total_rows_ = static_cast<size_t>(kmeans_conf.total_rows.value());
         }
         return Status::success;
     }
@@ -127,7 +129,7 @@ class FaissKmeansClusterNode : public ClusterNode {
         auto result = AssignInternal(dataset, balance, score, total_rows_);
         if (result.has_value()) {
             // Merge current batch into cumulative total
-            for (size_t i = 0; i < (size_t)clustering_->k; i++) {
+            for (size_t i = 0; i < static_cast<size_t>(clustering_->k); i++) {
                 points_per_cluster_total_[i] += points_per_cluster_[i];
             }
         }
@@ -201,13 +203,13 @@ FaissKmeansClusterNode<DataType>::Train(const DataSet& dataset, const Config& cf
     const auto num_clusters = kmeans_conf.num_clusters.value();
     std::shared_ptr<faiss::Clustering> previous_clustering = clustering_;
     if (previous_clustering &&
-        (previous_clustering->k != (size_t)num_clusters || previous_clustering->d != (size_t)dim)) {
+        (std::cmp_not_equal(previous_clustering->k, num_clusters) || std::cmp_not_equal(previous_clustering->d, dim))) {
         LOG_KNOWHERE_ERROR_ << "train called again with different params: " << num_clusters << " , " << dim
                             << std::endl;
         return expected<DataSetPtr>::Err(Status::invalid_param_in_json, "rain called again with different params");
     }
     std::vector<size_t> total_points_per_cluster = points_per_cluster_;
-    size_t best_score = (size_t)-1, current_score = 0;
+    size_t best_score = std::numeric_limits<size_t>::max(), current_score = 0;
     std::vector<size_t> best_point_per_cluster;
     expected<DataSetPtr> best_res;
     std::shared_ptr<faiss::Clustering> best_clustering;
@@ -302,17 +304,20 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     const auto num_rows = dataset.GetRows();
     const float* queries = static_cast<const float*>(dataset.GetTensor());
     // Dynamic balance_probes: sqrt(K) * 0.5, capped at 2048
-    size_t probes = balance ? std::min((size_t)(sqrt((double)clustering_->k) * 0.5), (size_t)2048) : 1;
-    if (balance && probes < 10)
+    size_t probes = balance ? std::min(static_cast<size_t>(std::sqrt(static_cast<double>(clustering_->k)) * 0.5),
+                                       static_cast<size_t>(2048))
+                            : 1;
+    if (balance && probes < 10) {
         probes = 10;  // minimum 10 probes for balance
+    }
     std::vector<DataType> dis(num_rows * probes);
     std::vector<faiss::idx_t> idx(num_rows * probes);
 
     // Ensure histograms are properly sized
-    if (points_per_cluster_.size() != (size_t)clustering_->k) {
+    if (points_per_cluster_.size() != static_cast<size_t>(clustering_->k)) {
         points_per_cluster_.resize(clustering_->k, 0);
     }
-    if (points_per_cluster_total_.size() != (size_t)clustering_->k) {
+    if (points_per_cluster_total_.size() != static_cast<size_t>(clustering_->k)) {
         points_per_cluster_total_.resize(clustering_->k, 0);
     }
 
@@ -321,14 +326,15 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
 
     // Cap based on the whole assignment's size when known, else on the total so far (prior batches) + this batch
     size_t already_assigned = 0;
-    for (size_t c = 0; c < (size_t)clustering_->k; c++) {
+    for (size_t c = 0; c < static_cast<size_t>(clustering_->k); c++) {
         already_assigned += points_per_cluster_total_[c];
     }
     size_t expected_total = std::max(already_assigned + num_rows, total_rows);
-    size_t avg_points_per_cluster = std::max((size_t)1, expected_total / clustering_->k);
-    size_t max_points_per_cluster = (size_t)(avg_points_per_cluster * max_ratio_);
-    if (max_points_per_cluster == 0)
+    size_t avg_points_per_cluster = std::max(static_cast<size_t>(1), expected_total / clustering_->k);
+    size_t max_points_per_cluster = static_cast<size_t>(avg_points_per_cluster * max_ratio_);
+    if (max_points_per_cluster == 0) {
         max_points_per_cluster = 1;
+    }
 
     size_t num_points_assigned_not_optimally = 0;
     std::vector<size_t> location_diff(num_rows, 0);
@@ -375,8 +381,9 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
         for (int i = 0; i < num_rows; i++) {
             for (size_t j = 0; j < probes; j++) {
                 faiss::idx_t next_best = idx[i * probes + j];
-                if (next_best < 0)
+                if (next_best < 0) {
                     continue;
+                }
                 if (points_per_cluster_total_[next_best] + points_per_cluster_[next_best] < max_points_per_cluster) {
                     p_id.get()[i] = next_best;
                     points_per_cluster_[next_best]++;
@@ -419,13 +426,13 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
 
     // Score = max cluster size (used to pick best restart during training)
     size_t total_shift = 0;
-    for (size_t i = 0; i < (size_t)num_rows; i++) {
+    for (size_t i = 0; std::cmp_less(i, num_rows); i++) {
         total_shift += location_diff[i];
     }
 
     LOG_KNOWHERE_INFO_ << "End assign: min points: " << min_points << " max points: " << max_points
-                       << " avg: " << avg_points_per_cluster
-                       << " ratio(max/avg): " << (double)max_points / std::max((double)avg_points_per_cluster, 1.0)
+                       << " avg: " << avg_points_per_cluster << " ratio(max/avg): "
+                       << static_cast<double>(max_points) / std::max(static_cast<double>(avg_points_per_cluster), 1.0)
                        << " num reassigned: " << num_points_assigned_not_optimally << " num fallback: " << num_fallback
                        << " total_shift: " << total_shift << " balance_probes: " << probes;
     score = balance ? total_shift : max_points;

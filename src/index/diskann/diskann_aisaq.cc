@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "diskann/aisaq.h"
 #include "diskann/aux_utils.h"
@@ -317,13 +318,13 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         LOG_KNOWHERE_ERROR_ << "inline pq more than max degree value";
         return Status::aisaq_error;
     }
-    if (build_conf.max_degree.value() > (int)diskann::defaults::MAX_GRAPH_DEGREE) {
+    if (std::cmp_greater(build_conf.max_degree.value(), diskann::defaults::MAX_GRAPH_DEGREE)) {
         LOG_KNOWHERE_ERROR_ << "max degree: " << build_conf.max_degree.value()
                             << " more than maximum allowed max degree value: " << diskann::defaults::MAX_GRAPH_DEGREE;
         return Status::aisaq_error;
     }
     size_t vector_size = build_conf.dim.value() * sizeof(DataType);
-    if (vector_size > (size_t)diskann::defaults::MAX_VECTOR_SIZE) {
+    if (vector_size > static_cast<size_t>(diskann::defaults::MAX_VECTOR_SIZE)) {
         LOG_KNOWHERE_ERROR_ << "vector_size: " << build_conf.dim.value()
                             << " is more than supported vector size: " << diskann::defaults::MAX_VECTOR_SIZE;
         return Status::aisaq_error;

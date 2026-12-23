@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <unordered_set>
+#include <utility>
 
 #include "diskann/aux_utils.h"
 #include "diskann/linux_aligned_file_reader.h"
@@ -452,20 +453,20 @@ DiskANNIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Conf
         LOG_KNOWHERE_ERROR_ << "DiskANN file path for build is empty." << std::endl;
         return Status::invalid_param_in_json;
     }
-    if (build_conf.max_degree.value() > (int)diskann::defaults::MAX_GRAPH_DEGREE) {
+    if (std::cmp_greater(build_conf.max_degree.value(), diskann::defaults::MAX_GRAPH_DEGREE)) {
         LOG_KNOWHERE_ERROR_ << "max degree: " << build_conf.max_degree.value()
                             << " more than maximum allowed max degree value: " << diskann::defaults::MAX_GRAPH_DEGREE;
         return Status::invalid_param_in_json;
     }
     size_t vector_size = build_conf.dim.value() * sizeof(DataType);
-    if (vector_size > (size_t)diskann::defaults::MAX_VECTOR_SIZE) {
+    if (vector_size > static_cast<size_t>(diskann::defaults::MAX_VECTOR_SIZE)) {
         LOG_KNOWHERE_ERROR_ << "vector_size: " << build_conf.dim.value()
                             << " is more than supported vector size: " << diskann::defaults::MAX_VECTOR_SIZE;
         return Status::invalid_param_in_json;
     }
-    _u64 max_node_len =
-        (((_u64)build_conf.max_degree.value() + 1) * sizeof(unsigned)) + (build_conf.dim.value() * sizeof(DataType));
-    if (max_node_len > (_u64)diskann::defaults::MAX_NODE_LEN) {
+    _u64 max_node_len = ((static_cast<_u64>(build_conf.max_degree.value()) + 1) * sizeof(unsigned)) +
+                        (build_conf.dim.value() * sizeof(DataType));
+    if (max_node_len > diskann::defaults::MAX_NODE_LEN) {
         LOG_KNOWHERE_ERROR_ << "max node len: " << max_node_len
                             << " is more than maximum allowed: " << diskann::defaults::MAX_NODE_LEN;
         return Status::invalid_param_in_json;
