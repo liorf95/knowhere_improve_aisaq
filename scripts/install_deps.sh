@@ -30,10 +30,15 @@ set -euo pipefail
 CONAN_VERSION="2.28.1"
 UV_VERSION="0.12.3"
 CONAN_REMOTE_URL="https://milvus01.jfrog.io/artifactory/api/conan/default-conan-local2"
-# cuVS >= 26.10 (GPU build) requires CMake >= 4.3 (via raft) and a C++20 standard
-# library with <format>, i.e. GCC >= 13.
-CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-4.3}"
-GCC_MIN_VERSION="${GCC_MIN_VERSION:-13}"
+# cuVS >= 26.10 (GPU build, WITH_GPU=True) requires CMake >= 4.3 (via raft) and a C++20
+# standard library with <format>, i.e. GCC >= 13. CPU builds keep the lower defaults.
+if [[ "${WITH_GPU:-}" =~ ^([Tt]rue|1|[Oo][Nn])$ ]]; then
+    CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-4.3}"
+    GCC_MIN_VERSION="${GCC_MIN_VERSION:-13}"
+else
+    CMAKE_MIN_VERSION="${CMAKE_MIN_VERSION:-3.28.1}"
+    GCC_MIN_VERSION="${GCC_MIN_VERSION:-}"
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KNOWHERE_PYTHON_VENV="${KNOWHERE_PYTHON_VENV:-${REPO_ROOT}/python/.venv}"
@@ -230,6 +235,9 @@ if [[ "${OS}" == "Linux" ]]; then
     }
 
     install_recent_gcc_apt() {
+        if [[ -z "${GCC_MIN_VERSION}" ]]; then
+            return
+        fi
         local current
         current="$(gcc -dumpversion 2>/dev/null || true)"
         if [[ -n "${current}" ]] && version_ge "${current}" "${GCC_MIN_VERSION}"; then
