@@ -329,7 +329,7 @@ FaissKmeansClusterNode<DataType>::AssignInternal(const DataSet& dataset, bool ba
     for (size_t c = 0; c < static_cast<size_t>(clustering_->k); c++) {
         already_assigned += points_per_cluster_total_[c];
     }
-    size_t expected_total = std::max(already_assigned + num_rows, total_rows);
+    size_t expected_total = std::max(already_assigned + static_cast<size_t>(num_rows), total_rows);
     size_t avg_points_per_cluster = std::max(static_cast<size_t>(1), expected_total / clustering_->k);
     size_t max_points_per_cluster = static_cast<size_t>(avg_points_per_cluster * max_ratio_);
     if (max_points_per_cluster == 0) {

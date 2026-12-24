@@ -1735,7 +1735,7 @@ void PQFlashIndex<T>::setup_thread_data(_u64 nthreads) {
 
     const size_t batch_size =
         std::min(AioContextPool::GetGlobalAioPool()->max_events_per_ctx(),
-                 std::min(defaults::MAX_N_NODE_READS / 2UL, sectors_to_visit.size()));
+                 std::min(static_cast<size_t>(defaults::MAX_N_NODE_READS / 2), sectors_to_visit.size()));
     const size_t half_buf_idx = defaults::MAX_N_NODE_READS / 2 * read_len_for_node;
     char        *sector_scratch = data.scratch.sector_scratch;
     std::vector<AlignedRead> frontier_read_reqs;
