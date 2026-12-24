@@ -39,9 +39,9 @@ struct DisPairLess {
 };
 
 inline knowhere::DataSetPtr
-GenDataSet(int rows, int dim, int seed = 42) {
+GenDataSet(int rows, int dim, int seed = 42, float max_val = 100.0) {
     std::mt19937 rng(seed);
-    std::uniform_real_distribution<> distrib(0.0, 100.0);
+    std::uniform_real_distribution<> distrib(0.0, max_val);
     float* ts = new float[rows * dim];
     for (int i = 0; i < rows * dim; ++i) ts[i] = distrib(rng);
     auto ds = knowhere::GenDataSet(rows, dim, ts);

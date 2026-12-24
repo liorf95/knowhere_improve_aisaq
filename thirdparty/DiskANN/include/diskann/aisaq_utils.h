@@ -38,6 +38,12 @@ namespace diskann {
     uint32_t aisaq_calc_max_inline_pq_vectors(uint32_t max_node_len, uint32_t pq_nbytes, uint32_t max_degree);
 
     int aisaq_rearrange_vectors_file(const std::string &file_path, const uint32_t *rearrange_map, uint32_t map_size);
+    /*
+     map num_ids ids through rearrange_map: rearranged_ids[i] = rearrange_map[ids[i]]
+     rearranged_ids must hold num_ids entries; it may be the same array as ids (in-place)
+     */
+    void aisaq_rearrange_ids(uint32_t *rearranged_ids, const uint32_t *ids, uint32_t num_ids,
+            const uint32_t *rearrange_map);
 
     const char *aisaq_get_io_engine_string(enum aisaq_pq_io_engine io_engine);
 

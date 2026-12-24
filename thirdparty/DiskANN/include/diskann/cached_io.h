@@ -3,9 +3,11 @@
 
 #pragma once
 #include <cstring>
+#include <cerrno>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <unistd.h>
 
 #include "ann_exception.h"
 #include "knowhere/log.h"
@@ -20,7 +22,7 @@ public:
     }
 
     cached_ifstream(const std::string& filename, uint64_t cacheSize)
-    : cache_size(cacheSize), cur_off(0) {
+    : cache_size(cacheSize), cur_off(0), file_name(filename) {
         reader.exceptions(std::ifstream::failbit | std::ifstream::badbit);
         this->open(filename, cache_size);
     }
@@ -33,6 +35,13 @@ public:
         this->cur_off = 0;
 
         try {
+            // Check file accessibility before opening to capture real errno
+            if (access(filename.c_str(), R_OK) != 0) {
+                int err = errno;
+                LOG_KNOWHERE_ERROR_ << "cached_ifstream: access() failed for '"
+                                    << filename << "', errno=" << err
+                                    << " (" << strerror(err) << ")";
+            }
             reader.open(filename, std::ios::binary | std::ios::ate);
             fsize = reader.tellg();
             reader.seekg(0, std::ios::beg);
@@ -46,6 +55,11 @@ public:
                                 << ", size: " << fsize
                                 << ", cache_size: " << cacheSize;
         } catch (std::system_error& e) {
+            int err = errno;
+            LOG_KNOWHERE_ERROR_ << "cached_ifstream: exception opening '"
+                                << filename << "', errno=" << err
+                                << " (" << strerror(err) << ")"
+                                << ", system_error code=" << e.code().value();
             throw diskann::FileException(filename, e, __FUNCSIG__, __FILE__,
                     __LINE__);
         }
@@ -68,7 +82,7 @@ public:
             uint64_t cached_bytes = cache_size - cur_off;
             if (n_bytes - cached_bytes > fsize - reader.tellg()) {
                 std::stringstream stream;
-                stream << "Reading beyond end of file" << std::endl;
+                stream << "Reading beyond end of file: " << file_name << std::endl;
                 stream << "n_bytes: " << n_bytes << " cached_bytes: " << cached_bytes
                        << " fsize: " << fsize << " current pos:" << reader.tellg()
                        << std::endl;
@@ -126,6 +140,7 @@ private:
     uint64_t cur_off = 0;
     // file size
     uint64_t fsize = 0;
+    std::string file_name;
 };
 
 // sequential cached writes

@@ -25,6 +25,10 @@ class ClusterFactory {
     template <typename DataType>
     expected<Cluster<ClusterNode>>
     Create(const std::string& name, const Object& object = nullptr) noexcept;
+    // Creates the cluster, then applies the creation parameters in `json` (see ClusterNode::Configure).
+    template <typename DataType>
+    expected<Cluster<ClusterNode>>
+    Create(const std::string& name, const Json& json) noexcept;
     template <typename DataType>
     const ClusterFactory&
     Register(const std::string& name, std::function<Cluster<ClusterNode>(const Object&)> func);

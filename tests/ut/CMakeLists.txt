@@ -66,6 +66,11 @@ target_link_libraries(knowhere_tests PRIVATE
 if(WITH_SVS)
   target_link_libraries(knowhere_tests PRIVATE faiss_svs)
 endif()
+if(WITH_CUVS)
+  # knowhere links raft/cuVS/CUDA privately, but tests include headers that pull them in
+  # (hnswlib/hnswalg.h -> raft, DiskANN/diskann_gpu.h -> cuda_fp16.h).
+  target_link_libraries(knowhere_tests PRIVATE raft::raft cuvs::cuvs CUDA::cudart)
+endif()
 if(NOT APPLE)
   target_link_libraries(knowhere_tests PRIVATE atomic stdc++fs)
 endif()

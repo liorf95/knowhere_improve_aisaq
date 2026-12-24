@@ -48,9 +48,9 @@ namespace diskann {
     std::condition_variable cond;
     std::mutex              status_mtx;
   };
-  template<typename T>
+
   struct QueryScratch {
-    T *coord_scratch = nullptr;  // MUST BE AT LEAST [sizeof(T) * data_dim]
+    _u8 *coord_scratch = nullptr;  // MUST BE AT LEAST [sizeof(T) * data_dim]
 
     char *sector_scratch =
         nullptr;          // MUST BE AT LEAST [MAX_N_SECTOR_READS * SECTOR_LEN]
@@ -62,7 +62,7 @@ namespace diskann {
         nullptr;  // MUST BE AT LEAST diskann MAX_DEGREE
     _u8 *aligned_pq_coord_scratch =
         nullptr;  // MUST BE AT LEAST  [N_CHUNKS * MAX_DEGREE]
-    T     *aligned_query_T = nullptr;
+    _u8     *aligned_query_T = nullptr;
     float *aligned_query_float = nullptr;
 
     tsl::robin_set<_u64> *visited = nullptr;
@@ -74,10 +74,17 @@ namespace diskann {
     
     };
 
-  template<typename T>
+  
   struct ThreadData {
-    QueryScratch<T> scratch;
+    QueryScratch scratch;
   };
+
+
+
+    // thread-specific scratch
+    extern ConcurrentQueue<ThreadData> thread_data;
+    //thread_data reference count
+    extern std::atomic<size_t>  thread_data_rc;
 
   /** Algorithm Introduction for diskann-iterator
    * First, two unbounded min-heaps are maintained: `retset` and `candidates`,
@@ -281,14 +288,14 @@ namespace diskann {
 
     // Init thread data and returns query norm if avaialble.
     // If there is no value, there is nothing to do with the given query
-    std::optional<float> init_thread_data(ThreadData<T> &data, const T *query1);
+    std::optional<float> init_thread_data(ThreadData &data, const T *query1);
 
     // Brute force search for the given query. Use beam search rather than
     // sending whole bunch of requests at once to avoid all threads sending I/O
     // requests and the time overlaps.
     // The beam width is adjusted in the function.
     void brute_force_beam_search(
-        ThreadData<T> &data, const float query_norm, const _u64 k_search,
+        ThreadData &data, const float query_norm, const _u64 k_search,
         _s64 *indices, float *distances, const _u64 beam_width_param,
         IOContext &ctx, QueryStats *stats,
         const knowhere::feder::diskann::FederResultUniq &feder,
@@ -402,8 +409,6 @@ namespace diskann {
     T                        *coord_cache_buf = nullptr;
     tsl::robin_map<_u32, T *> coord_cache;
 
-    // thread-specific scratch
-    ConcurrentQueue<ThreadData<T>> thread_data;
     _u64                           max_nthreads;
     bool                           load_flag = false;
     std::atomic<bool>              count_visited_nodes = false;

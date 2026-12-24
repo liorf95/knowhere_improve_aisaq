@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "diskann/aisaq.h"
 #include "diskann/aux_utils.h"
@@ -28,8 +29,8 @@ namespace knowhere {
 
 template <typename DataType>
 class AisaqIndexNode : public IndexNode {
-    static_assert(KnowhereFloatTypeCheck<DataType>::value,
-                  "AiSAQ only support floating point data type(float32, float16, bfloat16)");
+    static_assert(TypeMatch<DataType, fp32, fp16, bf16, int8>::value,
+                  "AiSAQ only support float32, float16, bfloat16 and int8 data types");
 
  public:
     using DistType = float;
@@ -273,18 +274,23 @@ AnyIndexFileExist(const std::string& index_prefix) {
            file_exist(GetOptionalFilenames(index_prefix));
 }
 
+template <typename DataType>
 inline bool
 CheckMetric(const std::string& diskann_metric) {
     if (diskann_metric != knowhere::metric::L2 && diskann_metric != knowhere::metric::IP &&
         diskann_metric != knowhere::metric::COSINE) {
-        LOG_KNOWHERE_ERROR_ << "AiSAQ currently only supports floating point "
-                               "data for Minimum Euclidean "
-                               "distance(L2), Max Inner Product Search(IP) "
-                               "and Minimum Cosine Search(COSINE).";
+        LOG_KNOWHERE_ERROR_ << "AiSAQ only supports Minimum Euclidean distance(L2), Max Inner Product "
+                               "Search(IP) and Minimum Cosine Search(COSINE).";
         return false;
-    } else {
-        return true;
     }
+    // int8 vectors cannot hold the normalized / augmented vectors required by IP and COSINE
+    if constexpr (std::is_same_v<DataType, knowhere::int8>) {
+        if (diskann_metric != knowhere::metric::L2) {
+            LOG_KNOWHERE_ERROR_ << "AiSAQ with int8 data only supports L2 metric, got " << diskann_metric;
+            return false;
+        }
+    }
+    return true;
 }
 }  // namespace
 
@@ -312,13 +318,17 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
         LOG_KNOWHERE_ERROR_ << "inline pq more than max degree value";
         return Status::aisaq_error;
     }
-
-    const int32_t max_degree = static_cast<int32_t>(diskann::defaults::MAX_AISAQ_MAX_DEGREE);
-    if (build_conf.max_degree.value() > max_degree) {
-        LOG_KNOWHERE_ERROR_ << "max degree more than maximum allowed max degree value";
+    if (std::cmp_greater(build_conf.max_degree.value(), diskann::defaults::MAX_GRAPH_DEGREE)) {
+        LOG_KNOWHERE_ERROR_ << "max degree: " << build_conf.max_degree.value()
+                            << " more than maximum allowed max degree value: " << diskann::defaults::MAX_GRAPH_DEGREE;
         return Status::aisaq_error;
     }
-
+    size_t vector_size = build_conf.dim.value() * sizeof(DataType);
+    if (vector_size > static_cast<size_t>(diskann::defaults::MAX_VECTOR_SIZE)) {
+        LOG_KNOWHERE_ERROR_ << "vector_size: " << build_conf.dim.value()
+                            << " is more than supported vector size: " << diskann::defaults::MAX_VECTOR_SIZE;
+        return Status::aisaq_error;
+    }
     if (build_conf.disk_pq_dims.value() < 0 || build_conf.disk_pq_dims.value() > build_conf.dim.value()) {
         LOG_KNOWHERE_ERROR_ << "disk PQ badget more than dimension value";
         return Status::aisaq_error;
@@ -343,7 +353,7 @@ AisaqIndexNode<DataType>::Build(const DataSetPtr dataset, std::shared_ptr<Config
                        << " disk PQ budget: " << build_conf.disk_pq_dims.value();
 
     std::scoped_lock lock(preparation_lock_);
-    if (!CheckMetric(build_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(build_conf.metric_type.value())) {
         LOG_KNOWHERE_ERROR_ << "Invalid metric type: " << build_conf.metric_type.value();
         return Status::invalid_metric_type;
     }
@@ -458,7 +468,7 @@ AisaqIndexNode<DataType>::Deserialize(const BinarySet& binset, std::shared_ptr<C
     diskann::aisaq_pq_io_engine pq_read_io_engine = diskann::aisaq_pq_io_engine_default;
 
     std::scoped_lock lock(preparation_lock_);
-    if (!CheckMetric(prep_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(prep_conf.metric_type.value())) {
         return Status::invalid_metric_type;
     }
     if (is_prepared_.load()) {
@@ -656,7 +666,7 @@ AisaqIndexNode<DataType>::Search(const DataSetPtr dataset, std::unique_ptr<Confi
     }
 
     auto search_conf = static_cast<const AisaqConfig&>(*cfg);
-    if (!CheckMetric(search_conf.metric_type.value())) {
+    if (!CheckMetric<DataType>(search_conf.metric_type.value())) {
         return expected<DataSetPtr>::Err(Status::invalid_metric_type, "unsupported metric type");
     }
 
@@ -826,6 +836,7 @@ AisaqIndexNode<DataType>::GetCachedNodeNum(const float cache_dram_budget, const 
     return num_nodes_to_cache;
 }
 
+KNOWHERE_SIMPLE_REGISTER_DENSE_INT_GLOBAL(AISAQ, AisaqIndexNode, knowhere::feature::DISK);
 KNOWHERE_SIMPLE_REGISTER_DENSE_FLOAT_ALL_GLOBAL(AISAQ, AisaqIndexNode, knowhere::feature::DISK)
 
 }  // namespace knowhere

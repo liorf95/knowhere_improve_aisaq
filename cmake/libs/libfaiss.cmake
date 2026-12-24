@@ -695,3 +695,78 @@ if(__PPC64)
                                       knowhere_utils)
   target_compile_definitions(faiss PRIVATE FINTEGER=int)
 endif()
+
+# ===========================================================================
+# FAISS GPU support for k-means acceleration (only when WITH_CUVS is enabled)
+# ===========================================================================
+if(WITH_CUVS)
+  set(FAISS_GPU_DIR ${KNOWHERE_THRID_ROOT}/faiss/faiss/gpu)
+
+  # Minimal set of GPU sources needed for GpuIndexFlat (used by k-means)
+  # We skip CAGRA/cuVS-specific sources since knowhere uses cuVS directly.
+  set(FAISS_GPU_SRCS
+    ${FAISS_GPU_DIR}/GpuAutoTune.cpp
+    ${FAISS_GPU_DIR}/GpuCloner.cpp
+    ${FAISS_GPU_DIR}/GpuDistance.cu
+    ${FAISS_GPU_DIR}/GpuIndex.cu
+    ${FAISS_GPU_DIR}/GpuIndexFlat.cu
+    ${FAISS_GPU_DIR}/GpuResources.cpp
+    ${FAISS_GPU_DIR}/StandardGpuResources.cpp
+    ${FAISS_GPU_DIR}/impl/BroadcastSum.cu
+    ${FAISS_GPU_DIR}/impl/Distance.cu
+    ${FAISS_GPU_DIR}/impl/FlatIndex.cu
+    ${FAISS_GPU_DIR}/impl/IndexUtils.cu
+    ${FAISS_GPU_DIR}/impl/InterleavedCodes.cpp
+    ${FAISS_GPU_DIR}/impl/L2Norm.cu
+    ${FAISS_GPU_DIR}/impl/L2Select.cu
+    ${FAISS_GPU_DIR}/impl/RemapIndices.cpp
+    ${FAISS_GPU_DIR}/impl/VectorResidual.cu
+    ${FAISS_GPU_DIR}/utils/BlockSelectFloat.cu
+    ${FAISS_GPU_DIR}/utils/DeviceUtils.cu
+    ${FAISS_GPU_DIR}/utils/StackDeviceMemory.cpp
+    ${FAISS_GPU_DIR}/utils/Timer.cpp
+    ${FAISS_GPU_DIR}/utils/WarpSelectFloat.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloat1.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloat32.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloat64.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloat128.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloat256.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatF512.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatF1024.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatF2048.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatT512.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatT1024.cu
+    ${FAISS_GPU_DIR}/utils/blockselect/BlockSelectFloatT2048.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloat1.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloat32.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloat64.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloat128.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloat256.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatF512.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatF1024.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatF2048.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatT512.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatT1024.cu
+    ${FAISS_GPU_DIR}/utils/warpselect/WarpSelectFloatT2048.cu
+  )
+
+  add_library(faiss_gpu OBJECT ${FAISS_GPU_SRCS})
+  set_target_properties(faiss_gpu PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+  )
+  target_include_directories(faiss_gpu PUBLIC
+    ${KNOWHERE_THRID_ROOT}/faiss)
+  target_link_libraries(faiss_gpu PUBLIC CUDA::cudart CUDA::cublas)
+  target_compile_definitions(faiss_gpu PRIVATE FINTEGER=int)
+
+  # Link faiss_gpu into the main faiss targets
+  target_link_libraries(faiss PRIVATE faiss_gpu)
+  if(TARGET faiss_avx2)
+    target_link_libraries(faiss_avx2 PRIVATE faiss_gpu)
+  endif()
+  if(TARGET faiss_avx512)
+    target_link_libraries(faiss_avx512 PRIVATE faiss_gpu)
+  endif()
+
+  message(STATUS "FAISS GPU support enabled for k-means acceleration")
+endif()

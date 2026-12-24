@@ -87,6 +87,13 @@ class AisaqConfig : public DiskANNConfig {
             .set_range(diskann::defaults::MIN_NUM_ENTRY_POINTS, diskann::defaults::MAX_NUM_ENTRY_POINTS)
             .description("number of entry points")
             .for_train();
+
+        KNOWHERE_CONFIG_DECLARE_FIELD(search_cache_budget_gb_ratio)
+            .description("the ratio of the size reserved for the search cache to the size of the raw data.")
+            .set_default(0)
+            .set_range(0, diskann::defaults::MAX_AISAQ_SEARCH_CACHE_GB_RATIO)
+            .for_train()
+            .for_deserialize();
     }
 };
 }  // namespace knowhere

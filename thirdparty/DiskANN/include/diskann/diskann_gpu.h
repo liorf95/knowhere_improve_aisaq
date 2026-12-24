@@ -40,6 +40,7 @@
 #pragma once
 
 #ifdef KNOWHERE_WITH_CUVS
+#include <cuda_fp16.h>
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 

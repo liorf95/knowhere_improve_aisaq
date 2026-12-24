@@ -149,6 +149,74 @@ namespace math_utils {
           return;
       }
 
+      // For small dimensions (PQ subspaces, dim < 16), skip BLAS and compute
+      // distances using the same decomposition as BLAS: ||a||² + ||b||² - 2·dot(a,b).
+      // This matches BLAS numerically (same pre-computed norms, same formula) while
+      // avoiding the sgemm call overhead that dominates at small dim.
+      // Double accumulation on the dot product matches BLAS internal precision.
+      // Two separate paths: k==1 fuses distance+argmin without writing dist_matrix
+      // (avoids memory traffic), k>1 writes distances and uses priority queue.
+      if (dim < 16 && k == 1)
+      {
+#pragma omp parallel for schedule(static, 8192)
+          for (int64_t i = 0; i < (int64_t)num_points; i++)
+          {
+              const float *point = data + i * dim;
+              float min_dist = std::numeric_limits<float>::max();
+              uint32_t min_idx = 0;
+              for (size_t j = 0; j < num_centers; j++)
+              {
+                  const float *center = centers + j * dim;
+                  double dot = 0;
+                  for (size_t d = 0; d < dim; d++)
+                  {
+                      dot += (double)point[d] * (double)center[d];
+                  }
+                  float dist = docs_l2sq[i] + centers_l2sq[j] - 2.0f * (float)dot;
+                  if (dist < min_dist)
+                  {
+                      min_dist = dist;
+                      min_idx = (uint32_t)j;
+                  }
+              }
+              center_index[i] = min_idx;
+          }
+          return;
+      }
+
+      if (dim < 16 && k > 1)
+      {
+#pragma omp parallel for schedule(static, 8192)
+          for (int64_t i = 0; i < (int64_t)num_points; i++)
+          {
+              const float *point = data + i * dim;
+              float *dist_row = dist_matrix + i * num_centers;
+              for (size_t j = 0; j < num_centers; j++)
+              {
+                  const float *center = centers + j * dim;
+                  double dot = 0;
+                  for (size_t d = 0; d < dim; d++)
+                  {
+                      dot += (double)point[d] * (double)center[d];
+                  }
+                  dist_row[j] = docs_l2sq[i] + centers_l2sq[j] - 2.0f * (float)dot;
+              }
+              std::priority_queue<PivotContainer> top_k_queue;
+              for (size_t j = 0; j < num_centers; j++)
+              {
+                  PivotContainer this_piv(j, dist_row[j]);
+                  top_k_queue.push(this_piv);
+              }
+              for (size_t j = 0; j < k; j++)
+              {
+                  PivotContainer this_piv = top_k_queue.top();
+                  center_index[i * k + j] = (uint32_t)this_piv.piv_id;
+                  top_k_queue.pop();
+              }
+          }
+          return;
+      }
+
       float *ones_a = new float[num_centers];
       float *ones_b = new float[num_points];
 

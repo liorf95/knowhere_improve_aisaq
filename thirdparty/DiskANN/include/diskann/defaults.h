@@ -35,8 +35,9 @@ const uint32_t DEFAULT_DISKANN_BEAMWIDTH = 8;
 const uint32_t DEFAULT_AISAQ_BEAMWIDTH = 2;
 const uint32_t MAX_AISAQ_VECTORS_BEAMWIDTH = 4;
 const uint32_t MAX_AISAQ_BEAMWIDTH = 16;
-const uint32_t MAX_AISAQ_MAX_DEGREE = 512;
 const uint32_t MAX_AISAQ_SEARCH_LIST_SIZE = 512;
+const uint32_t MAX_DISKANN_BEAMWIDTH_SIZE = 128;
+const float    MAX_AISAQ_SEARCH_CACHE_GB_RATIO = 0.3;
 
 // In-mem index related limits
 const float GRAPH_SLACK_FACTOR = 1.3;
@@ -44,8 +45,11 @@ const float GRAPH_SLACK_FACTOR = 1.3;
 // SSD Index related limits
 const uint64_t MAX_GRAPH_DEGREE = 512;
 const uint64_t SECTOR_LEN = 4096;
-const uint64_t MAX_N_SECTOR_READS = 256;
-
+const uint64_t MAX_N_SECTOR_READS = 1024;
+const uint64_t MAX_NODE_LEN = 262144; /* 256 K */
+const uint32_t MAX_VECTOR_SIZE = 16384; /* max vector size 16 Kb (supports up to 4096-dim fp32) */
+const uint64_t MAX_N_NODE_READS = (MAX_DISKANN_BEAMWIDTH_SIZE * 2);      /* used for reading index nodes and in AiSAQ by frontier cache */
+const uint64_t MAX_SCRATCH_LENGTH = (MAX_N_NODE_READS * MAX_NODE_LEN);
 
 // following constants should always be specified, but are useful as a
 // sensible default at cli / python boundaries

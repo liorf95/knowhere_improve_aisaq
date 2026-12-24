@@ -34,6 +34,32 @@ ClusterFactory::Create(const std::string& name, const Object& object) noexcept {
 }
 
 template <typename DataType>
+expected<Cluster<ClusterNode>>
+ClusterFactory::Create(const std::string& name, const Json& json) noexcept {
+    return GuardedCall([&]() -> expected<Cluster<ClusterNode>> {
+        auto cluster = Create<DataType>(name);
+        if (!cluster.has_value()) {
+            return cluster;
+        }
+        auto cfg = cluster.value().Node()->CreateConfig();
+        std::string msg;
+        Json json_(json);
+        auto status = Config::FormatAndCheck(*cfg, json_, &msg);
+        if (status == Status::success) {
+            status = Config::Load(*cfg, json_, knowhere::CLUSTER, &msg);
+        }
+        if (status != Status::success) {
+            return expected<Cluster<ClusterNode>>::Err(status, msg);
+        }
+        status = cluster.value().Node()->Configure(*cfg);
+        if (status != Status::success) {
+            return expected<Cluster<ClusterNode>>::Err(status, "invalid cluster creation config");
+        }
+        return cluster;
+    });
+}
+
+template <typename DataType>
 const ClusterFactory&
 ClusterFactory::Register(const std::string& name, std::function<Cluster<ClusterNode>(const Object&)> func) {
     static_assert(KnowhereDataTypeCheck<DataType>::value == true);
@@ -67,6 +93,12 @@ template knowhere::expected<knowhere::Cluster<knowhere::ClusterNode>>
 knowhere::ClusterFactory::Create<knowhere::bf16>(const std::string&, const Object&);
 template knowhere::expected<knowhere::Cluster<knowhere::ClusterNode>>
 knowhere::ClusterFactory::Create<knowhere::fp16>(const std::string&, const Object&);
+template knowhere::expected<knowhere::Cluster<knowhere::ClusterNode>>
+knowhere::ClusterFactory::Create<knowhere::fp32>(const std::string&, const Json&);
+template knowhere::expected<knowhere::Cluster<knowhere::ClusterNode>>
+knowhere::ClusterFactory::Create<knowhere::bf16>(const std::string&, const Json&);
+template knowhere::expected<knowhere::Cluster<knowhere::ClusterNode>>
+knowhere::ClusterFactory::Create<knowhere::fp16>(const std::string&, const Json&);
 template const knowhere::ClusterFactory&
 knowhere::ClusterFactory::Register<knowhere::fp32>(
     const std::string&, std::function<knowhere::Cluster<knowhere::ClusterNode>(const Object&)>);

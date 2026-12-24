@@ -273,8 +273,6 @@ namespace diskann {
             reversed_vectors_map[rid] = i;
         }
         if (i < num_points) {
-            delete [] reversed_vectors_map;
-            reversed_vectors_map = nullptr;
             LOG_KNOWHERE_ERROR_ << "rearranged vectors map error";
             return -1;
         }
@@ -416,6 +414,12 @@ namespace diskann {
         }
         diskann::save_bin<uint32_t>(file_path, data.get(), npts, dim);
         return 0;
+    }
+    void aisaq_rearrange_ids(uint32_t *rearranged_ids, const uint32_t *ids, uint32_t num_ids,
+            const uint32_t *rearrange_map) {
+        for (uint32_t i = 0; i < num_ids; i++) {
+            rearranged_ids[i] = rearrange_map[ids[i]];
+        }
     }
 
     const char *aisaq_get_io_engine_string(enum aisaq_pq_io_engine io_engine) {

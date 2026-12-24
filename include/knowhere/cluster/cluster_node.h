@@ -59,19 +59,22 @@ class ClusterNode : public Object {
     virtual expected<DataSetPtr>
     GetCentroids() const = 0;
 
-    // Inject externally-computed centroids, bypassing Train. After success,
-    // Assign and GetCentroids behave as they do after Train.
-    virtual Status
-    SetCentroids(const DataSet& centroids) {
-        (void)centroids;
-        return Status::not_implemented;
-    }
-
     virtual std::unique_ptr<Config>
     CreateConfig() const = 0;
 
     virtual std::string
     Type() const = 0;
+
+    virtual Status
+    SetCentroids(const DataSet& /*centroids*/) {
+        return Status::not_implemented;
+    }
+
+    // Applies creation-time parameters (see ClusterFactory::Create with a Json). Default: none are supported.
+    virtual Status
+    Configure(const Config& /*cfg*/) {
+        return Status::not_implemented;
+    }
 
     virtual ~ClusterNode() {
     }

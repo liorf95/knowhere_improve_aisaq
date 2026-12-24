@@ -127,3 +127,44 @@ brew install llvm
 ln -s "$(brew --prefix llvm)/bin/clang-format" "/usr/local/bin/clang-format"
 ln -s "$(brew --prefix llvm)/bin/clang-tidy" "/usr/local/bin/clang-tidy"
 ```
+### Code Coverage
+```bash
+apt install lcov gcovr
+```
+Build code with coverage support
+```bash
+mkdir -p build
+cd build
+conan install .. --build=missing -o with_coverage=True -o with_ut=True -o with_diskann=True -s compiler.libcxx=libstdc++11 -s build_type=Debug
+conan build ..
+```
+Unit test running and build coverage report
+```bash
+./Debug/tests/ut/knowhere_tests
+lcov --capture --directory . --output-file coverage.info
+lcov --remove coverage.info '/root/*' '/usr/*' -o coverage.info
+genhtml coverage.info --output-directory out
+```
+
+### BenchMark testing
+Build code with benchmark support
+```bash
+mkdir -p build
+cd build
+conan install .. --build=missing -o with_benchmark=True -o with_ut=True -o with_diskann=True -s compiler.libcxx=libstdc++11 -s build_type=Release
+conan build ..
+```
+Download datasets (SIFT or WIKI10
+```bash
+./aisaq_prepare.sh <target directory> [<data set type>]
+```
+Benchmark test running for dataset Sift
+```bash
+./benchmark_float_qps --gtest_filter="Benchmark_float_qps.TEST_DISKANN"
+./benchmark_float_qps --gtest_filter="Benchmark_float_qps.TEST_AISAQ_S"
+```
+Benchmark test running for dataset Wiki 10m
+```bash
+./benchmark_float_qps --gtest_filter="Benchmark_float_qps.TEST_DISKANN_WIKI10"
+./benchmark_float_qps --gtest_filter="Benchmark_float_qps.TEST_AISAQ_WIKI10_S"
+```

@@ -144,7 +144,7 @@ class DiskANNConfig : public BaseConfig {
         KNOWHERE_CONFIG_DECLARE_FIELD(beamwidth)
             .description("the maximum number of IO requests each query will issue per iteration of search code.")
             .set_default(diskann::defaults::DEFAULT_DISKANN_BEAMWIDTH)
-            .set_range(1, 128)
+            .set_range(1, diskann::defaults::MAX_DISKANN_BEAMWIDTH_SIZE)
             .for_search()
             .for_range_search()
             .for_iterator();

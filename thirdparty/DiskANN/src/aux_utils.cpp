@@ -479,6 +479,53 @@ namespace diskann {
     return 0;
   }
 
+#ifdef KNOWHERE_WITH_CUVS
+  namespace {
+    // Element type cuVS Vamana builds on for a given DiskANN element type.
+    // knowhere::fp16 holds IEEE binary16 bits, the same layout as CUDA half,
+    // so the raw file bytes can be handed to cuVS as half. cuVS has no bf16
+    // Vamana build, so bf16 always builds on CPU.
+    template<typename T>
+    struct cuvs_vamana_type {
+      using type = void;
+    };
+    template<>
+    struct cuvs_vamana_type<float> {
+      using type = float;
+    };
+    template<>
+    struct cuvs_vamana_type<int8_t> {
+      using type = int8_t;
+    };
+    template<>
+    struct cuvs_vamana_type<uint8_t> {
+      using type = uint8_t;
+    };
+    template<>
+    struct cuvs_vamana_type<knowhere::fp16> {
+      using type = half;
+    };
+
+    template<typename T>
+    constexpr bool cuvs_vamana_supported =
+        !std::is_void_v<typename cuvs_vamana_type<T>::type>;
+
+    template<typename T>
+    void cuvs_vamana_build(raft::device_resources const &dev_resources,
+                           const std::string &data_file,
+                           const std::string &out_file, unsigned R,
+                           unsigned L) {
+      using D = typename cuvs_vamana_type<T>::type;
+      static_assert(sizeof(D) == sizeof(T),
+                    "cuVS element type must match the on-disk element type");
+      auto dataset = read_bin_dataset<D, int64_t>(dev_resources, data_file);
+      vamana_build_and_write<D>(dev_resources,
+                                raft::make_const_mdspan(dataset.view()),
+                                out_file, R, L, 0.06, 1);
+    }
+  }  // namespace
+#endif
+
   template<typename T>
   std::unique_ptr<diskann::Index<T>> build_merged_vamana_index(
       std::string base_file, bool ip_prepared, diskann::Metric compareMetric,
@@ -492,10 +539,10 @@ namespace diskann {
 #ifdef KNOWHERE_WITH_CUVS
     raft::device_resources dev_resources;
     LOG_KNOWHERE_INFO_ << "gpu_get_mem_info: ";
-    LOG_KNOWHERE_INFO_ << "compareMetric: " <<  compareMetric << " is_same_v: " <<  (std::is_same_v<T, float> || std::is_same_v<T, uint8_t>);
+    LOG_KNOWHERE_INFO_ << "compareMetric: " <<  compareMetric << " cuvs_vamana_supported: " <<  cuvs_vamana_supported<T>;
     LOG_KNOWHERE_INFO_ << "valid_gpu_params: " <<  valid_gpu_params << " is_gpu_available: " <<  is_gpu_available();
     if(compareMetric == diskann::L2 && is_gpu_available() && valid_gpu_params &&
- 		   (std::is_same_v<T, float> || std::is_same_v<T, uint8_t>)) {
+ 		   cuvs_vamana_supported<T>) {
     	size_t gpu_free_mem, gpu_total_mem;
     	gpu_get_mem_info(dev_resources, gpu_free_mem, gpu_total_mem);
     	LOG_KNOWHERE_INFO_ << "GPU has " <<  gpu_free_mem/(1024*1024*1024L) <<
@@ -537,26 +584,10 @@ namespace diskann {
        if (use_gpu && valid_gpu_params)  {
     	   LOG_KNOWHERE_INFO_ << "Building with GPU!" << " R= "<< R<<" L=" << L;
 
-		   if (std::is_same_v<T, float>) {
-			   auto dataset = read_bin_dataset<float, int64_t>(dev_resources, base_file);
-			   vamana_build_and_write<float>(dev_resources,
-												raft::make_const_mdspan(dataset.view()),
-												mem_index_path,
-												R,
-												L,
-												0.06,
-												1);
-		   }else {
-			   auto dataset = read_bin_dataset<uint8_t, int64_t>(dev_resources, base_file);
-			   vamana_build_and_write<uint8_t>(dev_resources,
-												raft::make_const_mdspan(dataset.view()),
-												mem_index_path,
-												R,
-												L,
-												0.06,
-												1);
+		   if constexpr (cuvs_vamana_supported<T>) {
+			   cuvs_vamana_build<T>(dev_resources, base_file, mem_index_path, R, L);
+			   built_with_gpu = true;
 		   }
-		   built_with_gpu=true;
        }
 #endif
        if(!built_with_gpu) {
@@ -629,26 +660,10 @@ namespace diskann {
        LOG_KNOWHERE_INFO_ << "valid_gpu_params: " <<  valid_gpu_params << " use_gpu: " <<  use_gpu;
        if (use_gpu && valid_gpu_params) {
     	   LOG_KNOWHERE_INFO_ << "Building with GPU!" << " R= "<< shard_r <<" L=" << L;
-		   if (std::is_same_v<T, float> ) {
-			   auto dataset = read_bin_dataset<float, int64_t>(dev_resources, shard_base_file);
-			   vamana_build_and_write<float>(dev_resources,
-											raft::make_const_mdspan(dataset.view()),
-											shard_index_file,
-											shard_r,
-											L,
-											0.06,
-											1);
-		   }else {
-			   auto dataset = read_bin_dataset<uint8_t, int64_t>(dev_resources, shard_base_file);
-			   vamana_build_and_write<uint8_t>(dev_resources,
-											raft::make_const_mdspan(dataset.view()),
-											shard_index_file,
-											shard_r,
-											L,
-											0.06,
-											1);
+		   if constexpr (cuvs_vamana_supported<T>) {
+			   cuvs_vamana_build<T>(dev_resources, shard_base_file, shard_index_file, shard_r, L);
+			   built_with_gpu = true;
 		   }
-		   built_with_gpu = true;
        }
 #endif
       if(!built_with_gpu){
@@ -1431,7 +1446,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
         {
             if (sector % 100000 == 0)
             {
-                LOG_KNOWHERE_ERROR_ << "Sector #" << sector << "written";
+                LOG_KNOWHERE_INFO_ << "Sector #" << sector << "written";
             }
             memset(sector_buf.get(), 0, defaults::SECTOR_LEN);
             for (uint64_t sector_node_id = 0; sector_node_id < nnodes_per_sector && cur_node_id < npts_64;
@@ -1442,7 +1457,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
                 }
                 memset(node_buf.get(), 0, max_node_len);
                 // read cur node's nnbrs
-                vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));               
+                vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
 
                 // sanity checks on nnbrs
                 assert(nnbrs > 0);
@@ -1496,7 +1511,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
         {
             if ((i * nsectors_per_node) % 100000 == 0)
             {
-                LOG_KNOWHERE_ERROR_ << "Sector #" << i * nsectors_per_node << "written";
+                LOG_KNOWHERE_INFO_ << "Sector #" << i * nsectors_per_node << "written";
             }
             memset(multisector_buf.get(), 0, nsectors_per_node * defaults::SECTOR_LEN);
             memset(node_buf.get(), 0, max_node_len);
@@ -1504,7 +1519,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
                 vamana_reader_node_to_pos_map[i] = vamana_reader.tellg();
             }
             // read cur node's nnbrs
-            vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));            
+            vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
 
             // sanity checks on nnbrs
             assert(nnbrs > 0);
@@ -1547,7 +1562,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
 
     diskann_writer.close();
     diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), output_file_meta.size(), 1);
-    LOG_KNOWHERE_ERROR_ << "Output disk index file written to " << output_file;
+    LOG_KNOWHERE_INFO_ << "Output disk index file written to " << output_file;
 
     if (rearrange) {
         std::unique_ptr<uint32_t[]> rearranged_vectors_map = nullptr;
@@ -1576,7 +1591,7 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
                 n_entry_points = 1;
             }
         }
-      
+
         std::unordered_map<uint32_t, std::vector<uint32_t>> filter_to_medoid_ids;
         std::string vamana_reader_path = mem_index_file;
         uint32_t thread_count = std::min(knowhere::ThreadPool::GetGlobalBuildThreadPoolSize(), (size_t)AISAQ_MAX_REARRANGE_MAP_THREADS);
@@ -1606,16 +1621,13 @@ void create_aisaq_layout(const std::string base_file, const std::string mem_inde
             throw ANNException("failed to create aligned rearranged pq vectors file"
                    , -1, __FUNCSIG__, __FILE__, __LINE__);
         };
-        
+
         /* create rearrange map
         rearrange map contains mapping from  origin_id --> new_id */
         std::string rearrange_map_path = index_prefix_path + "_disk.index_rearrange.bin";
         diskann::save_bin<uint32_t>(rearrange_map_path, rearranged_vectors_map.get(), npts_64, 1, 0);
 
         pq_compressed_vectors_reader.close();
-        if (delete_file(pq_compressed_vectors_path) != 0 ) {
-          LOG_KNOWHERE_ERROR_ << "failed to delete file: " << pq_compressed_vectors_path;
-        }
     }
 }
 
@@ -1662,6 +1674,7 @@ template<typename T>
     // output a new base file which contains extra dimension with sqrt(1 -
     // ||x||^2/M^2) for every x, M is max norm of all points. Extra space on
     // disk needed!
+    if constexpr (knowhere::KnowhereFloatTypeCheck<T>::value) {
     if (config.compare_metric == diskann::Metric::INNER_PRODUCT) {
       LOG_KNOWHERE_INFO_
           << "Using Inner Product search, so need to pre-process base "
@@ -1693,6 +1706,7 @@ template<typename T>
       diskann::save_bin<float>(norm_file, norms_of_base.data(),
                                norms_of_base.size(), 1);
     }
+    }  // KnowhereFloatTypeCheck<T>
 
     unsigned R = config.max_degree;
     unsigned L = config.search_list_size;
@@ -1768,20 +1782,17 @@ template<typename T>
       if (disk_pq_dims > dim)
         disk_pq_dims = dim;
 
-      LOG_KNOWHERE_DEBUG_ << "Compressing base for disk-PQ into "
+      LOG_KNOWHERE_INFO_ << "Compressing base for disk-PQ into "
                           << disk_pq_dims << " chunks ";
       generate_pq_pivots(train_data.get(), train_size, (uint32_t) dim, 256,
                          (uint32_t) disk_pq_dims, NUM_KMEANS_REPS,
                          disk_pq_pivots_path, false);
-      if (config.compare_metric == diskann::Metric::INNER_PRODUCT ||
-          config.compare_metric == diskann::Metric::COSINE)
-        generate_pq_data_from_pivots<float>(
-            data_file_to_use.c_str(), 256, (uint32_t) disk_pq_dims,
-            disk_pq_pivots_path, disk_pq_compressed_vectors_path);
-      else
-        generate_pq_data_from_pivots<T>(
-            data_file_to_use.c_str(), 256, (uint32_t) disk_pq_dims,
-            disk_pq_pivots_path, disk_pq_compressed_vectors_path);
+      // The (possibly pre-processed for IP/COSINE) data file is always stored
+      // with element type T, so it must be read back as T (reading it as float
+      // overruns the file for fp16/bf16).
+      generate_pq_data_from_pivots<T>(
+          data_file_to_use.c_str(), 256, (uint32_t) disk_pq_dims,
+          disk_pq_pivots_path, disk_pq_compressed_vectors_path);
     }
     LOG_KNOWHERE_DEBUG_ << "Training data loaded of size " << train_size;
 
@@ -1904,6 +1915,9 @@ template<typename T>
     if (config.compare_metric == diskann::Metric::INNER_PRODUCT) {
       std::remove(data_file_to_use.c_str());
     }
+    if (config.aisaq_mode && config.rearrange) {
+      std::remove(pq_compressed_vectors_path.c_str());
+    }
     std::remove(mem_index_path.c_str());
     if (use_disk_pq)
       std::remove(disk_pq_compressed_vectors_path.c_str());
@@ -1946,17 +1960,11 @@ template<typename T>
       const std::string &cache_warmup_file, uint64_t &warmup_num,
       uint64_t warmup_dim, uint64_t warmup_aligned_dim);
 
-  // knowhere not support uint8/int8 diskann
-  // template uint32_t optimize_beamwidth<int8_t>(
-  //     std::unique_ptr<diskann::PQFlashIndex<int8_t>> &pFlashIndex,
-  //     int8_t *tuning_sample, _u64 tuning_sample_num,
-  //     _u64 tuning_sample_aligned_dim, uint32_t L, uint32_t nthreads,
-  //     uint32_t start_bw);
-  // template uint32_t optimize_beamwidth<uint8_t>(
-  //     std::unique_ptr<diskann::PQFlashIndex<uint8_t>> &pFlashIndex,
-  //     uint8_t *tuning_sample, _u64 tuning_sample_num,
-  //     _u64 tuning_sample_aligned_dim, uint32_t L, uint32_t nthreads,
-  //     uint32_t start_bw);
+  template uint32_t optimize_beamwidth<int8_t>(
+      std::unique_ptr<diskann::PQFlashIndex<int8_t>> &pFlashIndex,
+      int8_t *tuning_sample, _u64 tuning_sample_num,
+      _u64 tuning_sample_aligned_dim, uint32_t L, uint32_t nthreads,
+      uint32_t start_bw);
   template uint32_t optimize_beamwidth<float>(
       std::unique_ptr<diskann::PQFlashIndex<float>> &pFlashIndex,
       float *tuning_sample, _u64 tuning_sample_num,
@@ -1973,9 +1981,8 @@ template<typename T>
       _u64 tuning_sample_aligned_dim, uint32_t L, uint32_t nthreads,
       uint32_t start_bw);
 
-  // not support build uint8/int8 diskindex in knowhere
-  // template int build_disk_index<int8_t>(BuildConfig &config);
-  // template int build_disk_index<uint8_t>(BuildConfig &config);
+  // int8 is supported (L2 only, enforced in build_disk_index); uint8 is not.
+  template int build_disk_index<int8_t>(BuildConfig &config);
   template int build_disk_index<float>(BuildConfig &config);
   template int build_disk_index<knowhere::fp16>(BuildConfig &config);
   template int build_disk_index<knowhere::bf16>(BuildConfig &config);
